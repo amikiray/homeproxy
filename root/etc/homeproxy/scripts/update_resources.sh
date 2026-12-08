@@ -21,6 +21,7 @@ for _hp_c in "${HP_LIB_DIR:-/usr/lib/homeproxy}/common.sh" \
     [ -f "$_hp_c" ] && { . "$_hp_c"; break; }
 done
 unset _hp_self _hp_e _hp_c
+command -v hp_lock_acquire >/dev/null 2>&1 || { echo "homeproxy: fatal: common.sh not found" >&2; exit 1; }
 
 RESOURCES_DIR="${HP_RES_DIR:-/etc/$NAME/resources}"
 RUN_DIR="/var/run/$NAME"

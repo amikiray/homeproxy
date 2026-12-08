@@ -263,6 +263,7 @@ local function main()
 	-- Acquire the shared UCI writer lock ONLY for the reload -> diff -> commit window.
 	local added, removed, need_restart = 0, 0, false
 	local uok, uerr = hp.with_lock(uci_lock, function()
+		local inner_ok, inner_err = pcall(function()
 		uci:load(CFG)
 		local routing_mode = uci:get(CFG, UCIMAIN, "routing_mode") or "bypass_mainland_china"
 		local main_node, main_udp_node
@@ -390,10 +391,15 @@ local function main()
 		if not uci:commit(CFG) then
 			error("uci:commit failed — filesystem may be read-only or full")
 		end
+		end)
+		if not inner_ok then
+			-- Revert ONLY while uci_lock is held so we never wipe another writer's staged deltas.
+			pcall(function() uci:revert(CFG) end)
+			error(inner_err, 0)
+		end
 	end, 15, 120)
 
 	if not uok then
-		pcall(function() uci:revert(CFG) end)
 		error(uerr)
 	end
 

@@ -410,6 +410,7 @@ function _M.parseURL(url)
 	if not o.protocol or not o.hostname then return nil end
 
 	if o.userinfo then
+		o.raw_userinfo = o.userinfo
 		local u, p = o.userinfo:match("^([^:]*):(.*)$")
 		if u then
 			o.username = u
@@ -569,7 +570,11 @@ function _M.acquire_lock(lockdir, timeout_secs, stale_secs)
 	while true do
 		local rc = os.execute("mkdir " .. q .. " 2>/dev/null")
 		if rc == 0 or rc == true then
-			_M.writefile(lockdir .. "/pid", my_pid .. "\n")
+			if not _M.writefile(lockdir .. "/pid", my_pid .. "\n") then
+				os.remove(lockdir .. "/pid")
+				os.execute("rmdir " .. q .. " 2>/dev/null")
+				return false
+			end
 			return true
 		end
 		-- Capture inode FIRST so any concurrent recreate invalidates our check.
@@ -595,7 +600,11 @@ function _M.acquire_lock(lockdir, timeout_secs, stale_secs)
 					-- Retry mkdir immediately after reclaiming stale lock.
 					local mrc = os.execute("mkdir " .. q .. " 2>/dev/null")
 					if mrc == 0 or mrc == true then
-						_M.writefile(lockdir .. "/pid", my_pid .. "\n")
+						if not _M.writefile(lockdir .. "/pid", my_pid .. "\n") then
+							os.remove(lockdir .. "/pid")
+							os.execute("rmdir " .. q .. " 2>/dev/null")
+							return false
+						end
 						return true
 					end
 				end
@@ -610,7 +619,7 @@ end
 function _M.release_lock(lockdir)
 	local raw_p = _M.readfile(lockdir .. "/pid")
 	local pid = raw_p and raw_p:match("^%s*(%d+)%s*$") or nil
-	if not raw_p or pid == tostring(_M.getpid()) then
+	if pid == tostring(_M.getpid()) then
 		os.remove(lockdir .. "/pid")
 		os.execute("rmdir " .. _M.shellQuote(lockdir) .. " 2>/dev/null")
 	end
@@ -769,7 +778,7 @@ local function is_own_ip_addr(ip)
 	return own_ip_set[tostring(ip)] == true
 end
 
-function _M.is_local_host(h)
+function _M.is_local_host(h, allow_rfc1918)
 	if type(h) ~= "string" or h == "" then return false end
 	-- Strip brackets, IPv6 zone-index (%eth0 / %25eth0), trailing dot, lowercase.
 	h = h:gsub("^%[(.*)%]$", "%1"):gsub("%%.*$", ""):gsub("%.$", ""):lower()
@@ -819,8 +828,16 @@ function _M.is_local_host(h)
 	if o1 and is_own_ip_addr(o1 .. "." .. o2 .. "." .. o3 .. "." .. o4) then
 		return true
 	end
-	if _M.is_private_ip4_octets(o1, o2, o3, o4) then
-		return true
+	if o1 then
+		if allow_rfc1918 then
+			-- Upstream DNS may live on an RFC1918 LAN/modem IP (e.g. 192.168.1.1);
+			-- still block loopback, unspecified, link-local, and multicast.
+			if o1 == 0 or o1 == 127 or o1 >= 224 or (o1 == 169 and o2 == 254) then
+				return true
+			end
+		elseif _M.is_private_ip4_octets(o1, o2, o3, o4) then
+			return true
+		end
 	end
 	return false
 end

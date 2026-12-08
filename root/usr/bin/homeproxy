@@ -44,6 +44,7 @@ for _hp_c in "${HP_LIB_DIR:-/usr/lib/homeproxy}/common.sh" \
     [ -f "$_hp_c" ] && { . "$_hp_c"; break; }
 done
 unset _hp_self _hp_e _hp_c
+command -v hp_lock_acquire >/dev/null 2>&1 || { echo "homeproxy: fatal: common.sh not found" >&2; exit 1; }
 
 INIT=$(resolve_init "/etc/init.d/$CONF:/data/other_vol/homeproxy/init.d/$CONF") || INIT="/etc/init.d/$CONF"
 LUA_DIR="${HP_LIB_DIR:-/usr/lib/homeproxy}"
@@ -139,8 +140,16 @@ node_quarantined() { quarantine_names | grep -qxF "$1"; }
 # .hp-prev snapshot taken THIS run, then die. cprev/sprev flag the snapshots
 # taken this run; a failed/absent backup just means "no prev to restore".
 gen_rollback() {
-    [ "${cprev:-0}" = "1" ] && mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
-    [ "${sprev:-0}" = "1" ] && mv -f "$RUN_DIR/meow-s.yaml.hp-prev" "$RUN_DIR/meow-s.yaml"
+    if [ "${cprev:-0}" = "1" ]; then
+        mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+    else
+        rm -f "$RUN_DIR/meow-c.yaml"
+    fi
+    if [ "${sprev:-0}" = "1" ]; then
+        mv -f "$RUN_DIR/meow-s.yaml.hp-prev" "$RUN_DIR/meow-s.yaml"
+    else
+        rm -f "$RUN_DIR/meow-s.yaml"
+    fi
     return 0
 }
 
@@ -384,6 +393,8 @@ generate)
         # leaves cprev=0 -- "no prev to restore", non-fatal).
         if [ -e "$RUN_DIR/meow-c.yaml" ]; then
             cp -f "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-c.yaml.hp-prev" 2>/dev/null && cprev=1
+        elif [ -e "$RUN_DIR/meow-c.yaml.hp-prev" ]; then
+            cprev=1
         fi
         lua "$LUA_DIR/generate_client.lua" || { gen_rollback; die "client generation failed"; }
         [ -f "$RUN_DIR/meow-c.yaml" ] || { gen_rollback; die "meow-c.yaml missing after generation"; }
@@ -408,6 +419,8 @@ generate)
     if [ "$srv_en" = "1" ]; then
         if [ -e "$RUN_DIR/meow-s.yaml" ]; then
             cp -f "$RUN_DIR/meow-s.yaml" "$RUN_DIR/meow-s.yaml.hp-prev" 2>/dev/null && sprev=1
+        elif [ -e "$RUN_DIR/meow-s.yaml.hp-prev" ]; then
+            sprev=1
         fi
         # rc split (spec 8.1/F7): 2 = enabled sections existed but all were
         # quarantined -> warn and continue client-only (NOT a failure: no

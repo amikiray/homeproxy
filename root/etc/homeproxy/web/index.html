@@ -371,6 +371,7 @@ async function doRestart(){
 async function loadLog(){
  $('logSpin').style.display='inline-block';
  try{const t=await api('log',{q:'lines=120'});$('log').textContent=t||'(empty)'}
+ catch(e){toast('log: '+e.message)}
  finally{$('logSpin').style.display='none'}
 }
 function toggleTail(){

@@ -417,8 +417,10 @@ log "backup saved: $BACKUP_TAR"
 
 if [ -n "$STAGED_MEOW" ] && [ -x "$MEOW_BIN" ]; then
     rm -f "$MEOW_BACKUP"
-    cp -f "$MEOW_BIN" "$MEOW_BACKUP" 2>/dev/null \
-        || die "meow backup copy to tmpfs failed -- refusing to swap without rollback"
+    if ! cp -f "$MEOW_BIN" "$MEOW_BACKUP" 2>/dev/null; then
+        rm -f "$MEOW_BACKUP"
+        die "meow backup copy to tmpfs failed -- refusing to swap without rollback"
+    fi
 fi
 
 # -- Phase 3: Arm rollback/cleanup trap and apply changes --------------------
@@ -551,7 +553,8 @@ else
 fi
 
 log "starting services..."
-/etc/init.d/homeproxy start >>"$LOG" 2>&1
+init_rc=0
+/etc/init.d/homeproxy start >>"$LOG" 2>&1 || init_rc=$?
 /etc/init.d/homeproxy-web start >>"$LOG" 2>&1
 
 # -- verify within TIMEOUT seconds -----------------------------------------
@@ -588,9 +591,18 @@ meow_expected=0
 # the master switch was explicitly turned off.
 [ "$hp_disabled" = 0 ] && [ "$HP_WAS_RUNNING" = "yes" ] && meow_expected=1
 
+# Reconcile with init.d exit code: rc=2 is the defined "nothing runnable"
+# no-op (e.g. server.enabled=1 with all listeners quarantined and no client
+# node), and rc=0 with a quarantined server leaves meow-s.yaml absent while
+# meow-c runs normally. Any other non-zero exit is a hard start failure.
 exp_yamls=""
-[ "$expect_c" = 1 ] && exp_yamls="$exp_yamls meow-c.yaml"
-[ "$expect_s" = 1 ] && exp_yamls="$exp_yamls meow-s.yaml"
+if [ "$init_rc" = 2 ]; then
+    log "init.d start returned rc=2 (no runnable client/server instance) -- verifying web UI instead."
+    expect_c=0; expect_s=0; meow_expected=0
+elif [ "$init_rc" = 0 ]; then
+    [ "$expect_c" = 1 ] && exp_yamls="$exp_yamls meow-c.yaml"
+    [ "$expect_s" = 1 ] && [ -s /var/run/homeproxy/meow-s.yaml ] && exp_yamls="$exp_yamls meow-s.yaml"
+fi
 
 # Stage-2 probe (meow_expected=1 only): an end-to-end fetch through the mixed
 # port proves "meow + node + upstream" all work -- a process that starts but
@@ -608,7 +620,9 @@ conn_probe() {
 }
 
 ok=0; i=0; fail_reason=""
-if [ "$meow_expected" = 0 ]; then
+if [ "$init_rc" != 0 ] && [ "$init_rc" != 2 ]; then
+    fail_reason="init.d start failed (rc=$init_rc)"
+elif [ "$meow_expected" = 0 ]; then
     log "no node/server configured -- verifying web UI instead of meow..."
     while [ "$i" -lt "$TIMEOUT" ]; do
         if proc_running '[u]httpd.*homeproxy'; then ok=1; break; fi
@@ -681,8 +695,10 @@ if [ "$ok" = 1 ]; then
     exit 0
 fi
 
-if [ "$meow_expected" = 1 ]; then
-    log "FAILED: meow ${fail_reason:-did not start within ${TIMEOUT}s}."
+if [ -n "$fail_reason" ]; then
+    log "FAILED: ${fail_reason}."
+elif [ "$meow_expected" = 1 ]; then
+    log "FAILED: meow did not start within ${TIMEOUT}s."
 else
     log "FAILED: web UI did not come up within ${TIMEOUT}s."
 fi

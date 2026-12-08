@@ -14,6 +14,7 @@ for _hp_c in "${HP_LIB_DIR:-/usr/lib/homeproxy}/common.sh" \
 	[ -f "$_hp_c" ] && { . "$_hp_c"; break; }
 done
 unset _hp_e _hp_c
+command -v hp_lock_acquire >/dev/null 2>&1 || { echo "homeproxy: fatal: common.sh not found" >&2; exit 1; }
 
 HP_LIB_DIR="${HP_LIB_DIR:-/usr/lib/homeproxy}"
 export HP_LUAPATH="$HP_LIB_DIR"
@@ -27,6 +28,7 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 lua "$HP_LIB_DIR/migrate_config.lua" || exit 1
 hp_lock_release "$LK_DIR"
+trap - EXIT TERM INT
 
 # Register a fw3 include so homeproxy iptables rules are re-applied whenever
 # the firewall reloads/restarts (fw3 flushes the base chains). Idempotent.

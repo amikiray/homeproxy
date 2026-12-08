@@ -141,7 +141,7 @@ uci:foreach(UCICONFIG, UCISERVER, function(cfg)
 		local pwd = cfg.password
 		local decoded = type(pwd) == "string"
 			and (#pwd % 4 == 0)
-			and pwd:match("^[A-Za-z0-9%+/]+=*$")
+			and pwd:match("^[A-Za-z0-9%+/]+=?=?$")
 			and hp.decodeBase64Str(pwd) or nil
 		if not decoded or #decoded ~= need then
 			record_skip(cfg, string.format(

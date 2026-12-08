@@ -20,6 +20,7 @@ for _hp_c in "$HP/lib/common.sh" /usr/lib/homeproxy/common.sh; do
 	[ -f "$_hp_c" ] && { . "$_hp_c"; break; }
 done
 unset _hp_c
+command -v hp_lock_acquire >/dev/null 2>&1 || { log "fatal: common.sh not found"; exit 1; }
 
 # Concurrency guard: auto_start + cron tick can race on the same boot.
 # Uses mkdir lock (zero FD leaks into started services; works without flock).
@@ -34,26 +35,35 @@ trap 'exit 130' INT
 
 # Merge files from a premature real directory $1 into persistent $2 without
 # overwriting existing files on $2 (POSIX/BusyBox-safe; no GNU tar -k).
+# Writes the listing to a temp file first so cd/find failures are never masked
+# by a pipeline's right-hand `while read` exit status.
 merge_missing_dir() {
-	local src="$1" dst="$2" rel d
-	( cd "$src" && find . ! -name '.' ) 2>/dev/null | while IFS= read -r rel; do
+	local src="$1" dst="$2" rel d tmp="$RUN/.merge_list.$$" rc=0
+	if ! ( cd "$src" && find . ! -name '.' ) >"$tmp" 2>/dev/null; then
+		rm -f "$tmp"
+		return 1
+	fi
+	while IFS= read -r rel; do
 		rel=${rel#./}
 		[ -n "$rel" ] || continue
 		if [ -d "$src/$rel" ] && [ ! -L "$src/$rel" ]; then
-			mkdir -p "$dst/$rel" || return 1
+			mkdir -p "$dst/$rel" || { rc=1; break; }
 		elif [ ! -e "$dst/$rel" ] && [ ! -L "$dst/$rel" ]; then
 			d=$(dirname "$dst/$rel")
-			mkdir -p "$d" || return 1
+			mkdir -p "$d" || { rc=1; break; }
 			cp -a "$src/$rel" "$dst/$rel" 2>/dev/null \
 				|| cp -p "$src/$rel" "$dst/$rel" 2>/dev/null \
-				|| return 1
+				|| { rc=1; break; }
 		fi
-	done
+	done <"$tmp"
+	rm -f "$tmp"
+	return "$rc"
 }
 
 # 1. /etc/homeproxy symlink (resources + scripts resolve through it)
 if [ -L /etc/homeproxy ]; then
-	ln -sfn "$HP" /etc/homeproxy 2>/dev/null
+	# Avoid non-atomic unlink+symlink every 5 min when target is already right.
+	[ "$(readlink /etc/homeproxy 2>/dev/null)" = "$HP" ] || ln -sfn "$HP" /etc/homeproxy 2>/dev/null
 elif [ -d /etc/homeproxy ] && [ -d "$HP" ]; then
 	if merge_missing_dir /etc/homeproxy "$HP"; then
 		log "merged stale /etc/homeproxy into $HP (existing files kept)"

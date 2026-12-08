@@ -21,6 +21,7 @@ for _hp_c in "${HP_LIB_DIR:-/usr/lib/homeproxy}/common.sh" \
     [ -f "$_hp_c" ] && { . "$_hp_c"; break; }
 done
 unset _hp_self _hp_e _hp_c
+command -v hp_lock_acquire >/dev/null 2>&1 || { echo "homeproxy: fatal: common.sh not found" >&2; exit 1; }
 
 HP_DIR="${HP_DIR:-/etc/homeproxy}"
 HP_LUA_DIR="${HP_LIB_DIR:-/usr/lib/homeproxy}"
@@ -217,22 +218,28 @@ start_service() {
         elif [ -e "$RUN_DIR/meow-c.yaml.hp-prev" ]; then
             cprev=1
         fi
-        lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH"
-        if [ ! -e "$RUN_DIR/meow-c.yaml" ]; then
-            log "Error: failed to generate client configuration."
-            [ "$cprev" = "1" ] && mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+        local crc=0
+        lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH" || crc=$?
+        if [ "$crc" != "0" ] || [ ! -e "$RUN_DIR/meow-c.yaml" ]; then
+            log "Error: failed to generate client configuration (rc=$crc)."
+            if [ "$cprev" = "1" ]; then
+                mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+            else
+                rm -f "$RUN_DIR/meow-c.yaml"
+            fi
             teardown_takeover
             return 1
         elif ! "$PROG" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR" 2>>"$LOG_PATH"; then
-            # A bad *unused* node (materialized as a probe outbound for the
-            # web UI per-node ping) can fail the whole-config check. Retry
-            # without the probe outbounds so a single malformed node never
-            # blocks startup; ping-all is simply unavailable for that run.
             log "Config check failed; retrying without per-node probe outbounds..."
-            HP_MATERIALIZE_ALL_NODES=0 lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH"
-            if [ ! -e "$RUN_DIR/meow-c.yaml" ] || ! "$PROG" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR" 2>>"$LOG_PATH"; then
+            crc=0
+            HP_MATERIALIZE_ALL_NODES=0 lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH" || crc=$?
+            if [ "$crc" != "0" ] || [ ! -e "$RUN_DIR/meow-c.yaml" ] || ! "$PROG" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR" 2>>"$LOG_PATH"; then
                 log "Error: wrong client configuration detected."
-                [ "$cprev" = "1" ] && mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+                if [ "$cprev" = "1" ]; then
+                    mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+                else
+                    rm -f "$RUN_DIR/meow-c.yaml"
+                fi
                 teardown_takeover
                 return 1
             fi

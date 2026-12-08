@@ -62,7 +62,11 @@ hp_lock_acquire() {
 	mkdir -p "${lk%/*}" 2>/dev/null
 	while :; do
 		if mkdir "$lk" 2>/dev/null; then
-			printf '%s\n' "$$" >"$lk/pid" 2>/dev/null
+			if ! printf '%s\n' "$$" >"$lk/pid" 2>/dev/null; then
+				rm -f "$lk/pid" 2>/dev/null
+				rmdir "$lk" 2>/dev/null
+				return 1
+			fi
 			HP_LOCK_PEER=""
 			return 0
 		fi
@@ -102,12 +106,12 @@ hp_lock_acquire() {
 	done
 }
 
-# Release a mkdir lock only if we still own it (or its pidfile is absent).
+# Release a mkdir lock ONLY if our own PID is recorded as its owner.
 hp_lock_release() {
 	local lk="$1" _p
 	[ -d "$lk" ] || return 0
 	_p=$(cat "$lk/pid" 2>/dev/null)
-	if [ ! -e "$lk/pid" ] || [ "$_p" = "$$" ]; then
+	if [ "$_p" = "$$" ]; then
 		rm -f "$lk/pid" 2>/dev/null
 		rmdir "$lk" 2>/dev/null
 	fi
@@ -115,11 +119,12 @@ hp_lock_release() {
 }
 
 # Find PIDs matching ERE $1; works with or without pgrep (BusyBox fallback).
+# Uses `ps ww` (unlimited width) before `ps w` (132-col cap on BusyBox).
 proc_pids() {
 	if command -v pgrep >/dev/null 2>&1; then
 		pgrep -f "$1" 2>/dev/null
 	else
-		ps w 2>/dev/null | awk -v pat="$1" -v me="$$" '
+		(ps ww 2>/dev/null || ps w 2>/dev/null) | awk -v pat="$1" -v me="$$" '
 			$0 ~ pat && $0 !~ /awk -v pat=/ && $1 ~ /^[0-9]+$/ && $1 != me { print $1 }
 		'
 	fi

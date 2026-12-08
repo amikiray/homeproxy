@@ -52,7 +52,9 @@ local function qparam(hp, v)
 end
 
 local function raw_userinfo(url)
-	if not url or not url.username then return nil end
+	if not url then return nil end
+	if url.raw_userinfo ~= nil then return uridecode_component(url.raw_userinfo) end
+	if not url.username then return nil end
 	local raw = url.username .. (url.password and (":" .. url.password) or "")
 	return uridecode_component(raw)
 end
@@ -183,7 +185,7 @@ end
 -- Strict standard padded base64 check for shadowsocks 2022-blake3 keys
 -- (URL-safe or unpadded base64 fails runtime bind).
 local function b64_std_key_len(hp, s)
-	if type(s) ~= "string" or (#s % 4 ~= 0) or not s:match("^[A-Za-z0-9%+/]+=*$") then return nil end
+	if type(s) ~= "string" or (#s % 4 ~= 0) or not s:match("^[A-Za-z0-9%+/]+=?=?$") then return nil end
 	local d = hp.decodeBase64Str(s)
 	return d and #d or nil
 end
@@ -533,14 +535,15 @@ local function parse_ss(hp, rest)
 			end
 		end
 	end
-	-- Split authority from /path?query BEFORE finding the last '@', so '@'
-	-- inside plugin query options cannot corrupt the authority split.
-	local cut = body:find("[/?]")
-	local auth_part = cut and body:sub(1, cut - 1) or body
-	local tail_part = cut and body:sub(cut) or ""
-	local ssuserinfo, host_only = auth_part:match("^(.*)@([^@]*)$")
+	-- Split off only '?query' BEFORE finding the last '@', so '@' inside
+	-- plugin query options cannot corrupt the authority split while '/' inside
+	-- standard-Base64 SIP002 or SS-2022 userinfo/keys stays intact.
+	local qpos = body:find("?", 1, true)
+	local pre_q = qpos and body:sub(1, qpos - 1) or body
+	local q_tail = qpos and body:sub(qpos) or ""
+	local ssuserinfo, host_only = pre_q:match("^(.*)@([^@]*)$")
 	if not ssuserinfo then return nil, "malformed ss link (missing userinfo)" end
-	local hostpart = host_only .. tail_part
+	local hostpart = host_only .. q_tail
 	local ssurl = parse_share_url(hp, "ss", hostpart)
 	if not ssurl then return nil, "malformed ss link (bad host:port)" end
 	local ssp = ssurl.searchParams or {}

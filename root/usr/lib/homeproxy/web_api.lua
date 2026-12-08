@@ -157,28 +157,38 @@ end
 
 local function proc_running(pat)
 	local qp = hp.shellQuote(pat)
+	-- Callers should pass a bracket-trick pattern (e.g. "[m]eow -f ...") so
+	-- neither pgrep -f nor ps ww matches the sh -c wrapper itself.
 	local rc = os.execute(
 		"if command -v pgrep >/dev/null 2>&1; then pgrep -f " .. qp .. " >/dev/null 2>&1; " ..
-		"else ps w 2>/dev/null | awk -v pat=" .. qp .. " '$0 ~ pat && $0 !~ /awk -v pat=/ {f=1} END{exit !f}'; fi")
+		"else (ps ww 2>/dev/null || ps w 2>/dev/null) | awk -v pat=" .. qp ..
+		" -v me=\"$$\" '$0 ~ pat && $0 !~ /awk -v pat=/ && $1 ~ /^[0-9]+$/ && $1 != me {f=1} END{exit !f}'; fi")
 	return rc == 0 or rc == true
 end
 
 local function with_uci_write(fn)
 	local ok, r1, r2 = hp.with_lock(LOCK_DIR, function()
-		uci:load(CONF)
-		local res, err = fn()
+		-- Keep uci:revert strictly inside LOCK_DIR: libuci revert wipes the
+		-- global /tmp/.uci/homeproxy delta file, so calling it outside the
+		-- lock would clobber a concurrent writer's staged changes.
+		local pok, res, err = pcall(function()
+			uci:load(CONF)
+			local r, e = fn()
+			if e then return nil, e end
+			if not uci:commit(CONF) then return nil, "uci commit failed" end
+			return r, nil
+		end)
+		if not pok then
+			pcall(function() uci:revert(CONF) end)
+			return nil, tostring(res)
+		end
 		if err then
 			pcall(function() uci:revert(CONF) end)
 			return nil, err
 		end
-		if not uci:commit(CONF) then
-			pcall(function() uci:revert(CONF) end)
-			return nil, "uci commit failed"
-		end
 		return res, nil
 	end, 15, 120)
 	if not ok then
-		pcall(function() uci:revert(CONF) end)
 		if r1 == "lock busy" then json_err("uci lock busy — retry") end
 		json_err(tostring(r1))
 	end
@@ -243,7 +253,8 @@ local function parse_ipv6_groups(s)
 		local n4 = v4 and parse_ipv4_num(v4)
 		if not n4 then return nil end
 		v4_tail = { math.floor(n4 / 65536) % 65536, n4 % 65536 }
-		work = work:sub(1, #work - #v4 - 1)
+		-- Preserve trailing "::" (e.g. "2001:67c::1.2.3.4" -> "2001:67c::").
+		work = work:sub(1, #work - #v4)
 	end
 	local head_s, tail_s = work:match("^(.-)::(.*)$")
 	local head, tail = {}, {}
@@ -467,12 +478,12 @@ local function validate_dns_server(v)
 		if dport and not hp.validation("port", dport) then
 			json_err("bad DNS port: " .. tostring(dport))
 		end
-		if hp.is_local_host(dh) then json_err("DNS host must not be loopback/private/router: " .. dh) end
+		if hp.is_local_host(dh, true) then json_err("DNS host must not be loopback/link-local/router: " .. dh) end
 		if not (parse_ipv4_num(dh) or hp.validation("ip6addr", dh) or is_plain_hostname(dh)) then
 			json_err("bad DNS host: " .. dh)
 		end
 	else
-		if hp.is_local_host(v) then json_err("DNS server must not be loopback/private/router: " .. v) end
+		if hp.is_local_host(v, true) then json_err("DNS server must not be loopback/link-local/router: " .. v) end
 		if not (parse_ipv4_num(v) or hp.validation("ip6addr", v) or is_plain_hostname(v)) then
 			json_err("DNS must be an IP, hostname, keyword or proto:// URL (got: " .. v .. ")")
 		end
@@ -486,7 +497,7 @@ local act = Q.action
 
 if act == "state" or act == "status" then
 	uci:load(CONF)
-	local running = proc_running("meow -f " .. RUN_DIR .. "/meow-")
+	local running = proc_running("[m]eow -f " .. RUN_DIR .. "/meow-")
 	local bin = hp.meow_bin()
 	local vr = hp.executeCommand(hp.shellQuote(bin) .. " --version")
 	local version = ""
@@ -591,7 +602,9 @@ elseif act == "set_main_node" then
 				return nil, "no such node: " .. body
 			end
 		end
-		uci:set(CONF, "config", "main_node", body)
+		if not uci:set(CONF, "config", "main_node", body) then
+			return nil, "uci set failed"
+		end
 		return true
 	end)
 	if not do_restart() then json_err("config saved but service restart failed") end
@@ -602,7 +615,9 @@ elseif act == "set_routing_mode" then
 	local valid = { bypass_mainland_china = true, global = true, gfwlist = true, proxy_mainland_china = true, custom = true }
 	if not valid[body] then json_err("bad routing_mode: " .. body) end
 	with_uci_write(function()
-		uci:set(CONF, "config", "routing_mode", body)
+		if not uci:set(CONF, "config", "routing_mode", body) then
+			return nil, "uci set failed"
+		end
 		return true
 	end)
 	if not do_restart() then json_err("config saved but service restart failed") end
@@ -613,7 +628,9 @@ elseif act == "set_lan_proxy" then
 	local valid = { disabled = true, only_proxy = true, listed_only = true, except_listed = true }
 	if not valid[body] then json_err("bad lan_proxy_mode: " .. body) end
 	with_uci_write(function()
-		uci:set(CONF, "control", "lan_proxy_mode", body)
+		if not uci:set(CONF, "control", "lan_proxy_mode", body) then
+			return nil, "uci set failed"
+		end
 		return true
 	end)
 	if not do_restart() then json_err("config saved but service restart failed") end
@@ -743,8 +760,16 @@ elseif act == "set_direct_ips" or act == "set_proxy_ips" then
 		json_err("invalid line(s) — global IP/CIDR only, no private/bogon: " .. table.concat(bad, ","))
 	end
 	with_uci_write(function()
-		if #v4 > 0 then uci:set(CONF, "control", k4, v4) else uci:delete(CONF, "control", k4) end
-		if #v6 > 0 then uci:set(CONF, "control", k6, v6) else uci:delete(CONF, "control", k6) end
+		if #v4 > 0 then
+			if not uci:set(CONF, "control", k4, v4) then return nil, "uci set failed" end
+		else
+			uci:delete(CONF, "control", k4)
+		end
+		if #v6 > 0 then
+			if not uci:set(CONF, "control", k6, v6) then return nil, "uci set failed" end
+		else
+			uci:delete(CONF, "control", k6)
+		end
 		return true
 	end)
 	if not do_restart() then json_err("list saved but service restart failed") end
@@ -776,7 +801,9 @@ elseif act == "set_subscription_urls" then
 	end
 	with_uci_write(function()
 		if #urls > 0 then
-			uci:set(CONF, "subscription", "subscription_url", urls)
+			if not uci:set(CONF, "subscription", "subscription_url", urls) then
+				return nil, "uci set failed"
+			end
 		else
 			uci:delete(CONF, "subscription", "subscription_url")
 		end
@@ -792,8 +819,10 @@ elseif act == "set_dns" then
 	validate_dns_server(proxy_dns)
 	validate_dns_server(china_dns)
 	with_uci_write(function()
-		uci:set(CONF, "config", "dns_server", proxy_dns)
-		uci:set(CONF, "config", "china_dns_server", china_dns)
+		if not uci:set(CONF, "config", "dns_server", proxy_dns)
+			or not uci:set(CONF, "config", "china_dns_server", china_dns) then
+			return nil, "uci set failed"
+		end
 		return true
 	end)
 	if not do_restart() then json_err("config saved but service restart failed") end
@@ -855,17 +884,20 @@ elseif act == "ping_nodes" or act == "ping_all" then
 	local taglist = tmp .. "/tags"
 	hp.writefile(taglist, table.concat(tags, "\n") .. "\n")
 
-	-- Bounded concurrency (max 8 parallel curl probes) with cleanup trap so
-	-- uhttpd client disconnects cannot leak orphan curl processes or /tmp dirs.
+	-- Bounded concurrency (max 8 parallel curl probes) with explicit child PID
+	-- tracking: NEVER use `kill 0` here because uhttpd forks CGI in its own
+	-- process group and `kill 0` would take down uhttpd itself.
 	local batch_sh = string.format([[
 tmp=%s
-trap 'kill 0 2>/dev/null; exit 1' TERM INT PIPE
+pids=""
+trap 'for p in $pids; do kill "$p" 2>/dev/null; done; rm -rf "$tmp" 2>/dev/null; exit 1' TERM INT PIPE
 n=0
 while IFS= read -r tag; do
 	[ -n "$tag" ] || continue
-	( curl -s --max-time 8 -o "$tmp/$tag" -w '%%{http_code}' "%s/proxies/$tag/delay?url=%s&timeout=5000" >"$tmp/$tag.code" 2>/dev/null ) &
+	curl -s --max-time 8 -o "$tmp/$tag" -w '%%{http_code}' "%s/proxies/$tag/delay?url=%s&timeout=5000" >"$tmp/$tag.code" 2>/dev/null &
+	pids="$pids $!"
 	n=$((n + 1))
-	if [ "$n" -ge 8 ]; then wait; n=0; fi
+	if [ "$n" -ge 8 ]; then wait; pids=""; n=0; fi
 done < "$tmp/tags"
 wait
 ]], hp.shellQuote(tmp), API_URL, TEST_URL)
@@ -898,9 +930,12 @@ elseif act == "connectivity" then
 	hp.mkdir_p(tmp)
 	local sh = string.format([[
 tmp=%s
-trap 'kill 0 2>/dev/null; exit 1' TERM INT PIPE
-( curl -s -o /dev/null --max-time 8 -x "http://127.0.0.1:%d" -w '%%{http_code} %%{time_starttransfer}' %s >"$tmp/google" 2>/dev/null ) &
-( curl -s -o /dev/null --max-time 8 -w '%%{http_code} %%{time_starttransfer}' "http://www.baidu.com/" >"$tmp/baidu" 2>/dev/null ) &
+pids=""
+trap 'for p in $pids; do kill "$p" 2>/dev/null; done; rm -rf "$tmp" 2>/dev/null; exit 1' TERM INT PIPE
+curl -s -o /dev/null --max-time 8 -x "http://127.0.0.1:%d" -w '%%{http_code} %%{time_starttransfer}' %s >"$tmp/google" 2>/dev/null &
+pids="$pids $!"
+curl -s -o /dev/null --max-time 8 -w '%%{http_code} %%{time_starttransfer}' "http://www.baidu.com/" >"$tmp/baidu" 2>/dev/null &
+pids="$pids $!"
 wait
 ]], hp.shellQuote(tmp), mixed_port, hp.shellQuote(TEST_URL))
 	os.execute(sh)

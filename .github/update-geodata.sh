@@ -6,7 +6,7 @@ set -o pipefail
 BASE_DIR="$(cd "$(dirname "$0")" && pwd)"
 RESOURCES_DIR="$BASE_DIR/../root/etc/homeproxy/resources"
 
-TEMP_DIR="$(mktemp -d -p "$BASE_DIR")"
+TEMP_DIR="$(mktemp -d "$BASE_DIR/.tmp.XXXXXX")"
 trap 'rm -rf "$TEMP_DIR"' EXIT
 
 check_list_update() {
@@ -14,7 +14,8 @@ check_list_update() {
 	local listrepo="$2"
 	local listref="$3"
 	local listname="$4"
-	local tag="${listtype^^}"
+	local tag
+	tag="$(printf '%s' "$listtype" | tr '[:lower:]' '[:upper:]')"
 
 	local list_info
 	list_info="$(gh api "repos/$listrepo/commits?sha=$listref&path=$listname&per_page=1")" || list_info=""
@@ -49,8 +50,20 @@ check_list_update() {
 	return 0
 }
 
-check_list_update "china_ip4" "1715173329/IPCIDR-CHINA" "master" "ipv4.txt"
-check_list_update "china_ip6" "1715173329/IPCIDR-CHINA" "master" "ipv6.txt"
-check_list_update "gfw_list" "Loyalsoldier/v2ray-rules-dat" "release" "gfw.txt"
-check_list_update "china_list" "Loyalsoldier/v2ray-rules-dat" "release" "direct-list.txt" && \
-	sed -i -e 's/^full://' -e '/:/d' "$RESOURCES_DIR/china_list.txt"
+failed=0
+run_update() {
+	local rc=0
+	check_list_update "$@" || rc=$?
+	if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+		failed=1
+	fi
+	return "$rc"
+}
+
+run_update "china_ip4" "1715173329/IPCIDR-CHINA" "master" "ipv4.txt"
+run_update "china_ip6" "1715173329/IPCIDR-CHINA" "master" "ipv6.txt"
+run_update "gfw_list" "Loyalsoldier/v2ray-rules-dat" "release" "gfw.txt"
+if run_update "china_list" "Loyalsoldier/v2ray-rules-dat" "release" "direct-list.txt"; then
+	sed -i -e 's/^full://' -e '/:/d' "$RESOURCES_DIR/china_list.txt" || failed=1
+fi
+exit "$failed"

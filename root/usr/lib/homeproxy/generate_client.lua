@@ -918,13 +918,14 @@ local function wan_dns_url()
 	return "udp://" .. hp.bracket_v6(wan_dns)
 end
 
-local function dns_server_url(cfg)
+local function dns_server_url(cfg, outbound_override)
 	-- Returns a meow nameserver URL for an enabled dns_server section.
 	for _, k in ipairs({ "headers", "address_resolver", "address_strategy" }) do
 		if not isEmpty(cfg[k]) then
 			warn("dns server '%s': sing-box-only field '%s' -- dropped.", tostring(cfg[".name"]), k)
 		end
 	end
+	local eff_ob = not isEmpty(outbound_override) and outbound_override or cfg.outbound
 	local t = cfg.type or "udp"
 	local host = cfg.server
 	local port = strToInt(cfg.server_port)
@@ -935,13 +936,13 @@ local function dns_server_url(cfg)
 	local sni = not isEmpty(cfg.tls_sni) and ("#" .. cfg.tls_sni) or nil
 	if t == "udp" then
 		if isEmpty(host) then return nil, "missing server" end
-		return dns_url_for_outbound("udp://" .. hostport, cfg.outbound)
+		return dns_url_for_outbound("udp://" .. hostport, eff_ob)
 	elseif t == "tcp" then
 		if isEmpty(host) then return nil, "missing server" end
-		return dns_url_for_outbound("tcp://" .. hostport, cfg.outbound)
+		return dns_url_for_outbound("tcp://" .. hostport, eff_ob)
 	elseif t == "tls" then
 		if isEmpty(host) then return nil, "missing server" end
-		return dns_url_for_outbound("tls://" .. hostport .. (sni or ""), cfg.outbound)
+		return dns_url_for_outbound("tls://" .. hostport .. (sni or ""), eff_ob)
 	elseif t == "https" or t == "h3" then
 		if isEmpty(host) then return nil, "missing server" end
 		if t == "h3" then
@@ -949,13 +950,13 @@ local function dns_server_url(cfg)
 		end
 		local path = (type(cfg.path) == "string" and cfg.path ~= "") and cfg.path or "/dns-query"
 		if path:sub(1, 1) ~= "/" then path = "/" .. path end
-		return dns_url_for_outbound("https://" .. hostport .. path .. (sni or ""), cfg.outbound)
+		return dns_url_for_outbound("https://" .. hostport .. path .. (sni or ""), eff_ob)
 	elseif t == "quic" then
 		if isEmpty(host) then return nil, "missing server" end
 		warn("dns server '%s': quic (DoQ) is unsupported -- degraded to tls://.", tostring(cfg[".name"]))
-		return dns_url_for_outbound("tls://" .. hostport .. (sni or ""), cfg.outbound)
+		return dns_url_for_outbound("tls://" .. hostport .. (sni or ""), eff_ob)
 	elseif t == "local" or t == "system" or t == "system-dns" or t == "dhcp" then
-		return wan_dns_url()
+		return dns_url_for_outbound(wan_dns_url(), outbound_override)
 	elseif t == "rcode" and not isEmpty(cfg.rcode) then
 		local rc = tostring(cfg.rcode):lower()
 		if not MEOW_RCODES[rc] then
@@ -967,15 +968,17 @@ local function dns_server_url(cfg)
 	end
 end
 
-local function dns_pool_url(name, owner)
+local function dns_pool_url(name, owner, outbound_override)
 	if isEmpty(name) then return nil end
-	if name == "default-dns" or name == "system-dns" then return wan_dns_url() end
+	if name == "default-dns" or name == "system-dns" then
+		return dns_url_for_outbound(wan_dns_url(), outbound_override)
+	end
 	local sec = uci:get_all(UCICONFIG, name)
 	if type(sec) ~= "table" or sec[".type"] ~= UCIDNSSERVER or not hp.uci_true(sec.enabled) then
 		warn("%s: dns server '%s' is missing or disabled -- skipped.", owner, tostring(name))
 		return nil
 	end
-	local url, err = dns_server_url(sec)
+	local url, err = dns_server_url(sec, outbound_override)
 	if not url then
 		warn("%s: dns server '%s': %s -- skipped.", owner, tostring(name), tostring(err))
 	end
@@ -1509,12 +1512,18 @@ if routing_mode ~= "custom" then
 	end
 	if next(policy) then dns["nameserver-policy"] = NSPOLICY_PLACEHOLDER end
 else
-	-- custom mode (§7.4): global dns.nameserver uses ONLY the configured default
-	-- server (falling back to non-rcode dns_server entries when unset). Never put
-	-- rcode:// into the global nameserver race pool or its 0ms answer wins every query.
-	local default_dns_ref = uget(UCIROUTING, "default_outbound_dns")
-		or uget(UCIDNS, "default_server")
-	local default_dns_url = dns_pool_url(default_dns_ref, "default dns")
+	-- custom mode (§7.4): prefer an explicit (non-placeholder) dns_server section
+	-- from dns.default_server or routing.default_outbound_dns. Only when neither
+	-- names an explicit section do we scan enabled non-rcode dns_server entries
+	-- (falling back to wan_dns_url). Never put rcode:// into global dns.nameserver.
+	local function is_explicit_dns(v)
+		return not isEmpty(v) and v ~= "default-dns" and v ~= "system-dns"
+	end
+	local ds_ref = uget(UCIDNS, "default_server")
+	local rod_ref = uget(UCIROUTING, "default_outbound_dns")
+	local default_dns_ref = is_explicit_dns(ds_ref) and ds_ref
+		or (is_explicit_dns(rod_ref) and rod_ref) or nil
+	local default_dns_url = default_dns_ref and dns_pool_url(default_dns_ref, "default dns") or nil
 	if default_dns_url and default_dns_url:match("^rcode://") then
 		warn("default dns '%s' is rcode:// -- cannot be global nameserver, falling back.", tostring(default_dns_ref))
 		default_dns_url = nil
@@ -1564,15 +1573,12 @@ else
 			warn("%s: action '%s' is not 'route' -- skipped.", owner, tostring(cfg.action))
 			return
 		end
-		local url = dns_pool_url(cfg.server, owner)
+		local url = dns_pool_url(cfg.server, owner, cfg.outbound)
 		if not url then
 			if isEmpty(cfg.server) then
 				warn("%s: no dns server configured -- skipped.", owner)
 			end
 			return
-		end
-		if not isEmpty(cfg.outbound) then
-			url = dns_url_for_outbound(url, cfg.outbound)
 		end
 		local keys = {}
 		for _, v in ipairs(str_list(cfg.domain) or {}) do push(keys, v) end

@@ -23,10 +23,12 @@ _hp_self=$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd -P)
 for _hp_c in "$_hp_self/common.sh" /data/other_vol/homeproxy/lib/common.sh /usr/lib/homeproxy/common.sh; do
 	[ -f "$_hp_c" ] && { . "$_hp_c"; break; }
 done
+command -v hp_lock_acquire >/dev/null 2>&1 || { echo "homeproxy: fatal: common.sh not found" >&2; exit 1; }
 hp_load_env "$_hp_self"
 unset _hp_self _hp_c
 
 CFG=homeproxy
+HP_DIR="${HP_DIR:-/etc/homeproxy}"
 RES_DIR="${HP_RES_DIR:-$HP_DIR/resources}"
 RUN_DIR="${HP_RUN_DIR:-/var/run/homeproxy}"
 
@@ -254,7 +256,7 @@ stop_fw() {
 	while ip -6 rule del fwmark "$tproxy_mark" table "$table_mark" 2>/dev/null; do :; done
 	ip route flush table "$table_mark" 2>/dev/null
 	ip -6 route flush table "$table_mark" 2>/dev/null
-	if [ "${1:-}" != "keep_ipsets" ] || [ "$ntp_redirect" != "1" ]; then
+	if [ "${1:-}" != "keep_ipsets" ] || [ "$ntp_redirect" != "1" ] || [ "$lan_proxy_mode" = "disabled" ]; then
 		ntp_responder_stop
 	fi
 	cleanup_legacy_tun
@@ -318,9 +320,8 @@ ntp_responder_start() {
 		return 1
 	fi
 	mkdir -p "$RUN_DIR" 2>/dev/null
-	# Trap TERM/INT inside the supervisor and forward to the child lua process
-	# so stopping the supervisor never leaves an orphaned lua holding udp/123.
-	( command exec sh -c '
+	# Place # hp-ntp-super on line 1 so it stays visible even under 132-col `ps w`.
+	( command exec sh -c '# hp-ntp-super
 		c=""
 		trap '\''[ -n "$c" ] && kill "$c" 2>/dev/null; exit 0'\'' TERM INT
 		while :; do

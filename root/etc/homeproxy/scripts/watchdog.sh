@@ -57,6 +57,7 @@ for _hp_c in "${HP_LIB_DIR:-/usr/lib/homeproxy}/common.sh" \
              /usr/lib/homeproxy/common.sh; do
 	[ -f "$_hp_c" ] && { . "$_hp_c"; break; }
 done
+command -v hp_lock_acquire >/dev/null 2>&1 || { log "fatal: common.sh not found"; exit 1; }
 # Optional site-local overrides (persistent, never overwritten by upgrades).
 # Companion meow instances can be registered via semicolon-separated entries:
 #   HP_COMPANION_INSTANCES="name|pgrep_ere|/etc/init.d/x:/data/other_vol/x/init.d/x"

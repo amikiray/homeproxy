@@ -17,7 +17,10 @@ HP_DIR="/etc/homeproxy"
 WEB_DIR="$HP_DIR/web"
 # env.sh carries MiWiFi persistent-path overrides (incl. HP_WEBUI_PORT) on
 # installs laid down by install.sh; absent on a standard package install.
-[ -f /etc/homeproxy/env.sh ] && . /etc/homeproxy/env.sh
+for _e in /etc/homeproxy/env.sh /data/other_vol/homeproxy/env.sh; do
+	[ -f "$_e" ] && { . "$_e"; break; }
+done
+unset _e
 PORT="${HP_WEBUI_PORT:-8910}"
 
 LOG_PATH="/var/run/homeproxy/homeproxy.log"
@@ -27,7 +30,7 @@ log() { echo "$(date "+%H:%M:%S") [hp-web] $*" >> "$LOG_PATH" 2>/dev/null; }
 lan_ip() {
 	local ip
 	ip=$(ip -4 addr show br-lan 2>/dev/null | awk '/inet /{split($2,a,"/");print a[1];exit}')
-	[ -z "$ip" ] && ip=$(uci -q get network.lan.ipaddr 2>/dev/null)
+	[ -z "$ip" ] && ip=$(uci -q get network.lan.ipaddr 2>/dev/null | awk '{sub(/\/.*/,"",$1); print $1}')
 	[ -z "$ip" ] && ip=192.168.31.1
 	echo "$ip"
 }

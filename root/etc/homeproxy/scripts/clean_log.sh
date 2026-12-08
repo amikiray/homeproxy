@@ -3,17 +3,23 @@
 #
 # Copyright (C) 2022-2023 ImmortalWrt.org
 
+set -u
+
 NAME="homeproxy"
 
 log_max_size="50" #KB
 main_log_file="/var/run/$NAME/$NAME.log"
-singc_log_file="/var/run/$NAME/sing-box-c.log"
-sings_log_file="/var/run/$NAME/sing-box-s.log"
+meowc_log_file="/var/run/$NAME/meow-c.log"
+meows_log_file="/var/run/$NAME/meow-s.log"
 
 while true; do
 	sleep 180
-	for i in "$main_log_file" "$singc_log_file" "$sings_log_file"; do
+	for i in "$main_log_file" "$meowc_log_file" "$meows_log_file"; do
 		[ -s "$i" ] || continue
-		[ "$(( $(ls -l "$i" | awk -F ' ' '{print $5}') / 1024 >= log_max_size))" -eq "0" ] || echo "" > "$i"
+		sz=$(wc -c < "$i" 2>/dev/null) || continue
+		case "$sz" in ''|*[!0-9]*) continue ;; esac
+		if [ $((sz / 1024)) -ge "$log_max_size" ]; then
+			true > "$i" 2>/dev/null || true
+		fi
 	done
 done

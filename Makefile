@@ -2,19 +2,19 @@
 #
 # Copyright (C) 2022-2025 ImmortalWrt.org
 #
-# HomeProxy — sing-box front-end for routers without LuCI/nftables/ucode
+# HomeProxy — meow-rs front-end for routers without LuCI/nftables/ucode
 # (e.g. stock Xiaomi/MiWiFi). Backend logic is implemented in Lua and traffic
 # steering uses iptables + ipset instead of fw4/nftables.
 
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=homeproxy
-PKG_VERSION:=1.0.0
+PKG_VERSION:=2.0.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=ImmortalWrt / community
 
-LUCI_TITLE:=Modern proxy platform (sing-box) for iptables-only routers
+LUCI_TITLE:=Modern proxy platform (meow-rs) for iptables-only routers
 PKGARCH:=all
 
 define Package/homeproxy
@@ -24,8 +24,8 @@ define Package/homeproxy
   TITLE:=$(LUCI_TITLE)
   PKGARCH:=$(PKGARCH)
   DEPENDS:= \
-	+sing-box \
 	+lua \
+	+luasocket \
 	+libuci-lua \
 	+luci-lib-jsonc \
 	+iptables \
@@ -46,7 +46,7 @@ define Package/homeproxy
 endef
 
 define Package/homeproxy/description
-  Manages a sing-box client/server with a shell CLI instead of LuCI. Config
+  Manages a meow-rs client/server with a shell CLI instead of LuCI. Config
   generators and the subscription updater run under the on-device lua
   (luci.json + uci binding); firewall rules are applied with iptables/ipset
   so it works on devices without nftables/fw4/ucode (e.g. MiWiFi).
@@ -77,10 +77,12 @@ define Package/homeproxy/install
 	$(INSTALL_BIN) ./root/usr/bin/homeproxy $(1)/usr/bin/homeproxy
 	$(INSTALL_BIN) ./root/usr/lib/homeproxy/firewall.sh $(1)/usr/lib/homeproxy/firewall.sh
 	$(INSTALL_BIN) ./root/usr/lib/homeproxy/firewall_include.sh $(1)/usr/lib/homeproxy/firewall_include.sh
+	$(INSTALL_DATA) ./root/usr/lib/homeproxy/common.sh $(1)/usr/lib/homeproxy/common.sh
 	$(INSTALL_BIN) ./root/etc/homeproxy/scripts/boot_restore.sh $(1)/etc/homeproxy/scripts/boot_restore.sh
 	$(INSTALL_BIN) ./root/etc/homeproxy/scripts/clean_log.sh $(1)/etc/homeproxy/scripts/clean_log.sh
 	$(INSTALL_BIN) ./root/etc/homeproxy/scripts/update_crond.sh $(1)/etc/homeproxy/scripts/update_crond.sh
 	$(INSTALL_BIN) ./root/etc/homeproxy/scripts/update_resources.sh $(1)/etc/homeproxy/scripts/update_resources.sh
+	$(INSTALL_BIN) ./root/etc/homeproxy/scripts/watchdog.sh $(1)/etc/homeproxy/scripts/watchdog.sh
 	$(INSTALL_BIN) ./root/etc/homeproxy/web/cgi-bin/api $(1)/etc/homeproxy/web/cgi-bin/api
 	$(INSTALL_DATA) ./root/usr/lib/homeproxy/*.lua $(1)/usr/lib/homeproxy/
 	$(INSTALL_BIN) ./root/etc/uci-defaults/homeproxy $(1)/etc/uci-defaults/homeproxy

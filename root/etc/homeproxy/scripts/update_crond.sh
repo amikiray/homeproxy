@@ -3,17 +3,45 @@
 #
 # HomeProxy cron job: refresh resource lists and subscriptions.
 
-SCRIPTS_DIR="/etc/homeproxy/scripts"
-[ -f /etc/homeproxy/env.sh ] && . /etc/homeproxy/env.sh || true
+set -u
+
+_hp_self=$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd -P)
+for _hp_e in /etc/homeproxy/env.sh "$_hp_self/../env.sh" /data/other_vol/homeproxy/env.sh; do
+    [ -f "$_hp_e" ] && { . "$_hp_e"; break; }
+done
+for _hp_c in "${HP_LIB_DIR:-/usr/lib/homeproxy}/common.sh" \
+             "$_hp_self/../lib/common.sh" \
+             /data/other_vol/homeproxy/lib/common.sh \
+             /usr/lib/homeproxy/common.sh; do
+    [ -f "$_hp_c" ] && { . "$_hp_c"; break; }
+done
+unset _hp_self _hp_e _hp_c
+command -v hp_lock_acquire >/dev/null 2>&1 || { echo "homeproxy: fatal: common.sh not found" >&2; exit 1; }
+
+SCRIPTS_DIR="${HP_DIR:-/etc/homeproxy}/scripts"
 LUA_DIR="${HP_LIB_DIR:-/usr/lib/homeproxy}"
 export HP_LUAPATH="$LUA_DIR"
+RUN_DIR="/var/run/homeproxy"
 
-for i in "china_ip4" "china_ip6" "gfw_list" "china_list"; do
-    "$SCRIPTS_DIR"/update_resources.sh "$i"
+# Coalesce resource updates so we trigger at most one service restart instead of 4.
+res_updated=0
+for i in china_ip4 china_ip6 gfw_list china_list; do
+    HP_NO_RESTART=1 "$SCRIPTS_DIR/update_resources.sh" "$i"
+    [ "$?" = "0" ] && res_updated=1
 done
+if [ "$res_updated" = "1" ] && proc_running "[m]eow -f $RUN_DIR/meow-"; then
+    _init=$(resolve_init "/etc/init.d/homeproxy:/data/other_vol/homeproxy/init.d/homeproxy") && \
+        "$_init" restart >/dev/null 2>&1
+fi
 
-# Node-name migration must run before the updater: after a package upgrade
-# the UCI may still carry old-style section names which the updater would
-# treat as foreign and rebuild (losing the selected main_node).
-lua "$LUA_DIR/migrate_config.lua" 2>/dev/null
+# Node-name migration must run before the updater under the shared UCI lock.
+LK_DIR="$RUN_DIR/uci-write.lock.d"
+if hp_lock_acquire "$LK_DIR" 15 120; then
+    trap 'hp_lock_release "$LK_DIR"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    lua "$LUA_DIR/migrate_config.lua" 2>/dev/null
+    hp_lock_release "$LK_DIR"
+    trap - EXIT TERM INT
+fi
 lua "$LUA_DIR/update_subscriptions.lua"

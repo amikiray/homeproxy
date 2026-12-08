@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Subscription profiles for update-sub.sh (copy to /data/other_vol/meow-chain/subs.conf
+# and run `chmod 600`). Kept separate from crontab so tokens never appear in ps/cron.
+#
+# Optional global overrides:
+#   SUB_DOH="1.1.1.1:443,8.8.8.8:443"
+#   CHAIN_PROBE_ENC="http%3A%2F%2F203.0.113.10%3A18999%2F"
+#   CHAIN_GROUP_ENC="TransitPool"
+#   CHAIN_FALLBACK_ENC="TransitFallback"
+
+case "${PROFILE:-subA}" in
+	subA)
+		SUB_NAME="subA"
+		SUB_ENABLED=1
+		SUB_URL="https://provider-a.example.com/subscribe?token=<SUB_A_TOKEN>"
+		SUB_MANAGED="/data/other_vol/meow-chain/sub-a.yaml"
+		SUB_API="http://127.0.0.1:19091/providers/proxies/subA"
+		SUB_FILTER='1x$'
+		SUB_PRIORITY_FILE="/data/other_vol/meow-chain/priority-nodes.txt"
+		;;
+	subB)
+		# Example secondary profile (disabled by default; set SUB_ENABLED=1 to activate)
+		SUB_NAME="subB"
+		SUB_ENABLED=0
+		SUB_URL="https://provider-b.example.com/subscribe?token=<SUB_B_TOKEN>"
+		SUB_MANAGED="/data/other_vol/meow-chain/sub-b.yaml"
+		SUB_API="http://127.0.0.1:19091/providers/proxies/subB"
+		SUB_FILTER='-(0|[01][.][0-9]|2[.]0)x$'
+		SUB_PRIORITY_FILE=""
+		;;
+	*)
+		SUB_NAME="${PROFILE:-unknown}"
+		SUB_ENABLED=0
+		SUB_URL=""
+		;;
+esac

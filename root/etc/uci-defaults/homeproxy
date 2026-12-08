@@ -1,18 +1,44 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Run HomeProxy config migration/defaults once at first boot.
-lua /usr/lib/homeproxy/migrate_config.lua
+# Run HomeProxy config migration/defaults once at first boot. Honors the
+# install.sh-generated env.sh so the same file works on the persistent
+# MiWiFi layout (files under /data/other_vol) and a standard package build.
+set -u
+
+for _hp_e in /etc/homeproxy/env.sh /data/other_vol/homeproxy/env.sh; do
+	[ -f "$_hp_e" ] && { . "$_hp_e"; break; }
+done
+for _hp_c in "${HP_LIB_DIR:-/usr/lib/homeproxy}/common.sh" \
+	/data/other_vol/homeproxy/lib/common.sh \
+	/usr/lib/homeproxy/common.sh; do
+	[ -f "$_hp_c" ] && { . "$_hp_c"; break; }
+done
+unset _hp_e _hp_c
+command -v hp_lock_acquire >/dev/null 2>&1 || { echo "homeproxy: fatal: common.sh not found" >&2; exit 1; }
+
+HP_LIB_DIR="${HP_LIB_DIR:-/usr/lib/homeproxy}"
+export HP_LUAPATH="$HP_LIB_DIR"
+LK_DIR="/var/run/homeproxy/uci-write.lock.d"
+
+# Run migration under the shared UCI writer lock; fail non-zero on error so
+# OpenWrt's uci-defaults runner does NOT delete this script before it succeeds.
+hp_lock_acquire "$LK_DIR" 15 120 || exit 1
+trap 'hp_lock_release "$LK_DIR"' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+lua "$HP_LIB_DIR/migrate_config.lua" || exit 1
+hp_lock_release "$LK_DIR"
+trap - EXIT TERM INT
 
 # Register a fw3 include so homeproxy iptables rules are re-applied whenever
-# the firewall reloads/restarts (fw3 flushes the base chains). Mirrors the
-# upstream fw4-include behaviour. Idempotent.
+# the firewall reloads/restarts (fw3 flushes the base chains). Idempotent.
 if ! uci -q get firewall.homeproxy >/dev/null 2>&1; then
-    uci -q set firewall.homeproxy=include
-    uci -q set firewall.homeproxy.type='script'
-    uci -q set firewall.homeproxy.path='/usr/lib/homeproxy/firewall_include.sh'
-    uci -q set firewall.homeproxy.reload='1'
-    uci -q set firewall.homeproxy.enabled='1'
-    uci -q commit firewall
+	uci -q set firewall.homeproxy=include \
+		&& uci -q set firewall.homeproxy.type='script' \
+		&& uci -q set firewall.homeproxy.path="$HP_LIB_DIR/firewall_include.sh" \
+		&& uci -q set firewall.homeproxy.reload='1' \
+		&& uci -q set firewall.homeproxy.enabled='1' \
+		&& uci -q commit firewall || exit 1
 fi
 
 exit 0

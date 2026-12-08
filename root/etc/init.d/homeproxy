@@ -1,7 +1,7 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# HomeProxy init script (MiWiFi port): runs sing-box via procd, generates
+# HomeProxy init script (MiWiFi port): runs meow via procd, generates
 # configs with the on-device lua, and steers traffic with iptables+ipset.
 
 USE_PROCD=1
@@ -10,38 +10,173 @@ START=99
 STOP=10
 
 CONF="homeproxy"
-HP_DIR="/etc/homeproxy"
-[ -f /etc/homeproxy/env.sh ] && . /etc/homeproxy/env.sh || true
+_hp_self=$(CDPATH= cd "$(dirname "${initscript:-$0}")" 2>/dev/null && pwd -P)
+for _hp_e in /etc/homeproxy/env.sh "$_hp_self/../env.sh" /data/other_vol/homeproxy/env.sh; do
+    [ -f "$_hp_e" ] && { . "$_hp_e"; break; }
+done
+for _hp_c in "${HP_LIB_DIR:-/usr/lib/homeproxy}/common.sh" \
+             "$_hp_self/../lib/common.sh" \
+             /data/other_vol/homeproxy/lib/common.sh \
+             /usr/lib/homeproxy/common.sh; do
+    [ -f "$_hp_c" ] && { . "$_hp_c"; break; }
+done
+unset _hp_self _hp_e _hp_c
+command -v hp_lock_acquire >/dev/null 2>&1 || { echo "homeproxy: fatal: common.sh not found" >&2; exit 1; }
+
+HP_DIR="${HP_DIR:-/etc/homeproxy}"
 HP_LUA_DIR="${HP_LIB_DIR:-/usr/lib/homeproxy}"
 export HP_LUAPATH="$HP_LUA_DIR"
 RUN_DIR="/var/run/homeproxy"
 LOG_PATH="$RUN_DIR/homeproxy.log"
 
-PROG="${HP_SINGBOX:-$(command -v sing-box 2>/dev/null)}"
-[ -n "$PROG" ] || PROG="/usr/bin/sing-box"
+PROG="${HP_MEOW_BIN:-/usr/bin/meow}"
 
 log() {
-    echo -e "$(date "+%Y-%m-%d %H:%M:%S") [DAEMON] $*" >> "$LOG_PATH"
+    printf '%s\n' "$(date "+%Y-%m-%d %H:%M:%S") [DAEMON] $*" >> "$LOG_PATH" 2>/dev/null
+}
+
+# Run firewall.sh with its output captured into a variable first, then
+# best-effort appended to the log: a redirection failure (RUN_DIR absent,
+# LOG_PATH unwritable) must never abort the teardown itself (G1).
+run_fw() {   # $1 = start|stop|...
+    local fw out rc=0
+    if ! fw=$(resolve_fw); then
+        log "WARN: firewall.sh not found in any known path; skipping '$1'."
+        return 1
+    fi
+    out=$(sh "$fw" "$1" 2>&1) || rc=$?
+    [ -n "$out" ] && printf '%s\n' "$out" >>"$LOG_PATH" 2>/dev/null
+    return $rc
+}
+
+# Drop stale dnsmasq steering confs; restart dnsmasq only when something
+# was actually removed (spec 4.2). Shared by stop_service, the nil/enabled
+# early returns, and the "do not write" arm of the DNS block (G3).
+drop_dnsmasq_confs() {
+    if ls /tmp/dnsmasq.d/homeproxy_*.conf >/dev/null 2>&1; then
+        rm -f /tmp/dnsmasq.d/homeproxy_*.conf
+        /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    fi
+}
+
+# Canonical takeover teardown (spec 3.3 order): the flag gates the fw3
+# include so it goes first, the firewall stop follows, dnsmasq confs go
+# last. Every step is best-effort so one failure never interrupts the
+# rest. Shared by every start_service bail-out that must not leave LAN
+# steering behind.
+teardown_takeover() {
+    rm -f "$RUN_DIR/firewall.active"
+    run_fw stop
+    drop_dnsmasq_confs
+}
+
+# One-shot cleanup of the removed TUN arm (spec 3.5/6.6). migrate_config
+# records the old infra.tun_name AND tun_mark as "name mark" in
+# legacy-tun-name before deleting the UCI keys (files written by older
+# revisions carry the name alone); absent pieces fall back to the
+# historical singtun0/102. firewall.sh stop performs the same cleanup --
+# this covers stops where that script was absent or never ran. Everything
+# is best-effort and a no-op once clean.
+cleanup_legacy_tun() {
+    local tfile="$RUN_DIR/legacy-tun-name" tname="" tmark_file="" tmark ttable table_mark _t _n
+    if [ -s "$tfile" ]; then
+        set -- $(cat "$tfile" 2>/dev/null)
+        tname=${1:-}
+        tmark_file=${2:-}
+    fi
+    config_load "$CONF"
+    config_get tmark "infra" "tun_mark" "${tmark_file:-102}"
+    config_get ttable "infra" "tun_table" "102"
+    config_get table_mark "infra" "table_mark" "100"
+    # Drain tun fwmark rules from BOTH tables: older revisions shared
+    # table_mark for tun and tproxy rules before tun_table existed.
+    for _t in "$ttable" "$table_mark"; do
+        while ip rule del fwmark "$tmark" lookup "$_t" 2>/dev/null; do :; done
+        while ip -6 rule del fwmark "$tmark" lookup "$_t" 2>/dev/null; do :; done
+    done
+    for _n in $tname singtun0; do
+        [ -n "$_n" ] || continue
+        ip link show "$_n" >/dev/null 2>&1 || continue
+        ip route del default dev "$_n" table "$ttable" 2>/dev/null
+        ip route del default dev "$_n" table "$table_mark" 2>/dev/null
+        ip -6 route del default dev "$_n" table "$ttable" 2>/dev/null
+        ip -6 route del default dev "$_n" table "$table_mark" 2>/dev/null
+        ip link set "$_n" down 2>/dev/null
+        ip tuntap del mode tun name "$_n" 2>/dev/null || ip link del "$_n" 2>/dev/null
+    done
+    rm -f "$tfile"
+}
+
+# config_foreach callback for the server probe below: flags ANY enabled
+# `config server` section. server_enabled is assigned through dynamic
+# scope, so the caller must declare it before invoking config_foreach.
+server_enabled_probe() {
+    local _en
+    config_get_bool _en "$1" "enabled" "0"
+    [ "$_en" = "1" ] && server_enabled=1
+    return 0
 }
 
 start_service() {
     # RUN_DIR must exist before anything can write the log file.
     mkdir -p "$RUN_DIR"
 
-    # Migration must run BEFORE config_load: config_get reads a snapshot
-    # captured by config_load, so migrating afterwards would leave this run
-    # using pre-migration values (e.g. an ipv6_support default the migrator
-    # just rewrote) while the generators see the migrated ones.
-    if ! lua "$HP_LUA_DIR/migrate_config.lua" 2>>"$LOG_PATH"; then
-        log "Warning: config migration failed (continuing with current config)."
+    # Migration must run BEFORE config_load under the shared writer lock.
+    local _mig_lk="$RUN_DIR/uci-write.lock.d"
+    if hp_lock_acquire "$_mig_lk" 15 120; then
+        if ! lua "$HP_LUA_DIR/migrate_config.lua" 2>>"$LOG_PATH"; then
+            log "Warning: config migration failed (continuing with current config)."
+        fi
+        hp_lock_release "$_mig_lk"
+    else
+        # Never migrate unlocked: its commit would flush a live writer's
+        # half-staged delta. Idempotent -- the next start retries.
+        log "Config migration skipped: writer lock held by another process."
     fi
 
     config_load "$CONF"
 
-    local routing_mode proxy_mode lan_proxy_mode
+    # G5 master switch (spec 7.2): honor config.enabled before anything is
+    # generated. The teardown is defensive -- a takeover applied by a
+    # previous run must not outlive the switch being turned off -- and
+    # rc=2 reports a "defined no-op" (same convention as
+    # generate_server.lua), not a failure.
+    local enabled
+    config_get_bool enabled "config" "enabled" "1"
+    if [ "$enabled" != "1" ]; then
+        log "config.enabled=0 -- disabled; ensuring teardown and skipping start."
+        rm -f "$RUN_DIR/firewall.active"
+        # run_fw failure means firewall.sh is missing or died mid-stop, so
+        # its drain never ran: repeat the best-effort policy-routing +
+        # legacy-tun sweep stop_service performs (spec 6.6.3/6.6.4). A
+        # successful stop already drains these -- re-running is pointless.
+        if ! run_fw stop; then
+            local table_mark tproxy_mark
+            config_get table_mark "infra" "table_mark" "100"
+            config_get tproxy_mark "infra" "tproxy_mark" "101"
+            while ip rule del fwmark "$tproxy_mark" table "$table_mark" 2>/dev/null; do :; done
+            while ip -6 rule del fwmark "$tproxy_mark" table "$table_mark" 2>/dev/null; do :; done
+            ip route del local 0.0.0.0/0 dev lo table "$table_mark" 2>/dev/null
+            ip route flush table "$table_mark" 2>/dev/null
+            ip -6 route flush table "$table_mark" 2>/dev/null
+            cleanup_legacy_tun
+        fi
+        drop_dnsmasq_confs
+        return 2
+    fi
+
+    local routing_mode proxy_mode
     config_get routing_mode "config" "routing_mode" "bypass_mainland_china"
     config_get proxy_mode "config" "proxy_mode" "redirect_tproxy"
-    config_get lan_proxy_mode "control" "lan_proxy_mode" "disabled"
+    # Defensive normalization (mirrors firewall.sh): legacy TUN modes and
+    # unknown values degrade to redirect_tproxy, the strongest surviving
+    # combination. migrate_config already rewrote them; this is a fallback.
+    case "$proxy_mode" in
+        redirect|tproxy|redirect_tproxy) ;;
+        *)
+            log "Warning: unknown/legacy proxy_mode='$proxy_mode' -- treating as redirect_tproxy."
+            proxy_mode="redirect_tproxy" ;;
+    esac
 
     local outbound_node
     if [ "$routing_mode" != "custom" ]; then
@@ -50,136 +185,181 @@ start_service() {
         config_get outbound_node "routing" "default_outbound" "nil"
     fi
 
+    # meow-s runs when the master switch (the 'server' settings section) is
+    # on OR any `config server` section is enabled -- the old probe read
+    # only the named section and missed per-section enables entirely.
     local server_enabled
+    local cprev=""
     config_get_bool server_enabled "server" "enabled" "0"
+    [ "$server_enabled" = "1" ] || config_foreach server_enabled_probe server
 
     if [ "$outbound_node" = "nil" ] && [ "$server_enabled" = "0" ]; then
-        return 1
+        # Defensive takeover teardown, same order as the enabled=0 arm
+        # (spec 3.3): a running service whose UCI was switched to nil and
+        # then bare-started must not leave the flag + jump points behind
+        # as a LAN blackhole. The dnsmasq drop inside covers G3 (spec
+        # 4.2): nothing here will answer on the meow DNS port, so a stale
+        # conf turns every LAN query into a SERVFAIL.
+        teardown_takeover
+        # G9 (spec 5.1): "nothing to run" is a defined skip, not an error.
+        return 2
     fi
 
     if [ "$outbound_node" != "nil" ]; then
-        lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH"
-        if [ ! -e "$RUN_DIR/sing-box-c.json" ]; then
-            log "Error: failed to generate client configuration."
+        # spec 4.7: file rule-providers read their lists from
+        # $RUN_DIR/providers/ -- sync before generation/validation.
+        sync_rule_files "$routing_mode"
+
+        # Keep the last-known-good yaml: on final validation failure the
+        # previous file is restored (stop_service preserves .hp-prev across
+        # restart/reload so rollback still works after stop+start).
+        if [ -e "$RUN_DIR/meow-c.yaml" ]; then
+            cp -f "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-c.yaml.hp-prev" 2>/dev/null && cprev=1
+        elif [ -e "$RUN_DIR/meow-c.yaml.hp-prev" ]; then
+            cprev=1
+        fi
+        local crc=0
+        lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH" || crc=$?
+        if [ "$crc" != "0" ] || [ ! -e "$RUN_DIR/meow-c.yaml" ]; then
+            log "Error: failed to generate client configuration (rc=$crc)."
+            if [ "$cprev" = "1" ]; then
+                mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+            else
+                rm -f "$RUN_DIR/meow-c.yaml"
+            fi
+            teardown_takeover
             return 1
-        elif ! "$PROG" check --config "$RUN_DIR/sing-box-c.json" 2>>"$LOG_PATH"; then
-            # A bad *unused* node (now materialized as a probe outbound for the
-            # web UI per-node ping) can fail the whole-config check. Retry
-            # without the probe outbounds so a single malformed node never
-            # blocks startup; ping-all is simply unavailable for that run.
+        elif ! "$PROG" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR" 2>>"$LOG_PATH"; then
             log "Config check failed; retrying without per-node probe outbounds..."
-            HP_MATERIALIZE_ALL_NODES=0 lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH"
-            if [ ! -e "$RUN_DIR/sing-box-c.json" ] || ! "$PROG" check --config "$RUN_DIR/sing-box-c.json" 2>>"$LOG_PATH"; then
+            crc=0
+            HP_MATERIALIZE_ALL_NODES=0 lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH" || crc=$?
+            if [ "$crc" != "0" ] || [ ! -e "$RUN_DIR/meow-c.yaml" ] || ! "$PROG" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR" 2>>"$LOG_PATH"; then
                 log "Error: wrong client configuration detected."
+                if [ "$cprev" = "1" ]; then
+                    mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+                else
+                    rm -f "$RUN_DIR/meow-c.yaml"
+                fi
+                teardown_takeover
                 return 1
             fi
             log "Config OK after disabling per-node probe outbounds (ping-all unavailable this run)."
         fi
     fi
 
-    # Generate + validate server config (H9: both configs must be validated
-    # BEFORE any routing/tun/cron/firewall state mutation so a failure in
-    # either doesn't leave the system half-applied.  Outside the client block
-    # so server-only mode also works.)
+    # Generate + validate server config (both configs must be validated
+    # BEFORE any routing/firewall state mutation so a failure in either
+    # doesn't leave the system half-applied. Outside the client block so
+    # server-only mode also works.)
     if [ "$server_enabled" = "1" ]; then
+        local sprev=""
+        if [ -e "$RUN_DIR/meow-s.yaml" ]; then
+            cp -f "$RUN_DIR/meow-s.yaml" "$RUN_DIR/meow-s.yaml.hp-prev" 2>/dev/null && sprev=1
+        elif [ -e "$RUN_DIR/meow-s.yaml.hp-prev" ]; then
+            sprev=1
+        fi
         lua "$HP_LUA_DIR/generate_server.lua" 2>>"$LOG_PATH"
-        if [ ! -e "$RUN_DIR/sing-box-s.json" ]; then
+        local src=$?
+        if [ "$src" = "2" ]; then
+            # Zero usable server sections (every enabled one quarantined):
+            # the generator exits 2 instead of writing a listener-less
+            # yaml. Not a start failure -- continue with the client and
+            # simply do not run meow-s.
+            log "generate_server: no usable server sections -- meow-s skipped."
+            server_enabled=0
+        elif [ "$src" != "0" ] || [ ! -e "$RUN_DIR/meow-s.yaml" ]; then
             log "Error: failed to generate server configuration."
+            [ "$sprev" = "1" ] && mv -f "$RUN_DIR/meow-s.yaml.hp-prev" "$RUN_DIR/meow-s.yaml"
+            [ "$cprev" = "1" ] && mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+            teardown_takeover
             return 1
-        elif ! "$PROG" check --config "$RUN_DIR/sing-box-s.json" 2>>"$LOG_PATH"; then
+        elif ! "$PROG" -f "$RUN_DIR/meow-s.yaml" -t -d "$RUN_DIR" 2>>"$LOG_PATH"; then
             log "Error: wrong server configuration detected."
+            [ "$sprev" = "1" ] && mv -f "$RUN_DIR/meow-s.yaml.hp-prev" "$RUN_DIR/meow-s.yaml"
+            [ "$cprev" = "1" ] && mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+            teardown_takeover
             return 1
         fi
+        rm -f "$RUN_DIR/meow-s.yaml.hp-prev"
     fi
 
-    # All configs validated — now safe to mutate routing/firewall state (H9).
+    # Kept this far so a server-side rollback could restore the matching
+    # client generation; now the pair is final either way.
+    rm -f "$RUN_DIR/meow-c.yaml.hp-prev"
+
+    # generate_server rc=2 above flips server_enabled to 0; with a nil
+    # outbound this is now the same "nothing to run" case as the early
+    # arm -- bail the same way (defined skip, rc=2) before the watchdog
+    # cron and firewall are installed. The teardown is defensive, same
+    # posture as the early arms.
+    if [ "$outbound_node" = "nil" ] && [ "$server_enabled" = "0" ]; then
+        log "No outbound node and no usable server -- ensuring teardown and skipping start."
+        teardown_takeover
+        return 2
+    fi
+
+    # All configs validated -- now safe to mutate routing/firewall state.
+    local cron_changed=0
     if [ "$outbound_node" != "nil" ]; then
         # auto subscription update
-        local auto_update auto_update_time
+        local auto_update auto_update_time want_cron
         config_get_bool auto_update "subscription" "auto_update" "0"
         if [ "$auto_update" = "1" ]; then
             config_get auto_update_time "subscription" "auto_update_time" "2"
-            # Validate: must be a single integer 0-23 (H12: prevent command
-            # injection via UCI value written into crontab).
             case "$auto_update_time" in
                 ''|*[!0-9]*) auto_update_time="2" ;;
                 *)
                     [ "$auto_update_time" -ge 0 ] 2>/dev/null && [ "$auto_update_time" -le 23 ] 2>/dev/null || auto_update_time="2" ;;
             esac
-            sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>/dev/null
-            echo "0 $auto_update_time * * * $HP_DIR/scripts/update_crond.sh #${CONF}_autosetup" >> "/etc/crontabs/root"
-            /etc/init.d/cron restart >/dev/null 2>&1
-        fi
-
-        # routing table for tproxy / tun
-        local table_mark
-        config_get table_mark "infra" "table_mark" "100"
-        local ipv6_support
-        config_get_bool ipv6_support "config" "ipv6_support" "0"
-        # tproxy and tun are independent arms (a case would make the tun arm
-        # unreachable for tproxy_tun): tproxy_tun needs BOTH the fwmark/lo
-        # routing for TPROXYed traffic AND the tun device/rules for the rest.
-        if echo "$proxy_mode" | grep -q tproxy; then
-            local outbound_udp_node tproxy_mark
-            config_get outbound_udp_node "config" "main_udp_node" "nil"
-            config_get tproxy_mark "infra" "tproxy_mark" "101"
-            # fwmark rule + lo local route: needed for UDP tproxy, and also
-            # for TCP tproxy in modes without a redirect inbound.
-            if [ "$outbound_udp_node" != "nil" ] || [ "$routing_mode" = "custom" ] \
-                || ! echo "$proxy_mode" | grep -q redirect; then
-                ip rule add fwmark "$tproxy_mark" table "$table_mark" 2>/dev/null
-                ip route add local 0.0.0.0/0 dev lo table "$table_mark" 2>/dev/null
-                if [ "$ipv6_support" = "1" ]; then
-                    ip -6 rule add fwmark "$tproxy_mark" table "$table_mark" 2>/dev/null
-                    ip -6 route add local ::/0 dev lo table "$table_mark" 2>/dev/null
-                fi
+            want_cron="0 $auto_update_time * * * $HP_DIR/scripts/update_crond.sh #${CONF}_autosetup"
+            if ! grep -qxF "$want_cron" /etc/crontabs/root 2>/dev/null; then
+                sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>/dev/null
+                printf '%s\n' "$want_cron" >> "/etc/crontabs/root"
+                cron_changed=1
             fi
+        elif grep -q "#${CONF}_autosetup" /etc/crontabs/root 2>/dev/null; then
+            sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>/dev/null
+            cron_changed=1
         fi
-        if echo "$proxy_mode" | grep -q tun; then
-            local tun_name tun_mark tun_table
-            config_get tun_name "infra" "tun_name" "singtun0"
-            config_get tun_mark "infra" "tun_mark" "102"
-            # TUN-marked traffic needs a default route via the tun device;
-            # tproxy-marked traffic needs a local/lo route. They must not
-            # share a table: a single table can only hold one of the two.
-            config_get tun_table "infra" "tun_table" "102"
-            ip tuntap add mode tun user root name "$tun_name" 2>/dev/null
-            sleep 1
-            ip link set "$tun_name" up 2>/dev/null
-            ip route replace default dev "$tun_name" table "$tun_table" 2>/dev/null
-            ip rule add fwmark "$tun_mark" lookup "$tun_table" 2>/dev/null
-            [ "$ipv6_support" = "1" ] && {
-                ip -6 route replace default dev "$tun_name" table "$tun_table" 2>/dev/null
-                ip -6 rule add fwmark "$tun_mark" lookup "$tun_table" 2>/dev/null
-            }
-        fi
+    elif grep -q "#${CONF}_autosetup" /etc/crontabs/root 2>/dev/null; then
+        sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>/dev/null
+        cron_changed=1
+    fi
 
-        # sing-box (client)
-        [ -e "$RUN_DIR/sing-box-c.log" ] && : > "$RUN_DIR/sing-box-c.log"
-        procd_open_instance "sing-box-c"
-        procd_set_param command "$PROG"
-        procd_append_param command run --config "$RUN_DIR/sing-box-c.json"
-        uname -r | grep -Eq "^6\.6" && procd_set_param env "QUIC_GO_DISABLE_GSO"="true"
-        procd_set_param limits core="unlimited"
-        procd_set_param limits nofile="1000000 1000000"
-        procd_set_param stderr 1
-        procd_set_param stdout 1
-        procd_set_param respawn ${respawn_threshold:-360} ${respawn_timeout:-5} ${respawn_retry:-5}
+    # Watchdog cron line (spec 2.2): guaranteed present on every start that
+    # gets this far. stop_service removes the line again.
+    if ! grep -q "#${CONF}_watchdog" /etc/crontabs/root 2>/dev/null; then
+        echo "* * * * * [ -x $HP_DIR/scripts/watchdog.sh ] && $HP_DIR/scripts/watchdog.sh #${CONF}_watchdog" >> "/etc/crontabs/root"
+        cron_changed=1
+    fi
+    [ "$cron_changed" = "1" ] && /etc/init.d/cron restart >/dev/null 2>&1
+
+    # firewall (iptables+ipset). The flag gates the fw3 include: it must be
+    # set whenever start succeeded -- even with lan_proxy_mode=disabled, the
+    # server filter accepts it installs must survive a firewall reload.
+    if run_fw start; then
+        touch "$RUN_DIR/firewall.active" 2>/dev/null
+    else
+        log "Error: firewall.sh failed; cleaning up partial rules."
+        run_fw stop
+    fi
+
+    if [ "$outbound_node" != "nil" ]; then
+        [ -e "$RUN_DIR/meow-c.log" ] && { true > "$RUN_DIR/meow-c.log" 2>/dev/null || true; }
+        procd_open_instance "meow-c"
+        procd_set_param command /bin/sh -c "exec $PROG -f $RUN_DIR/meow-c.yaml -d $RUN_DIR --no-external-plugins >>$RUN_DIR/meow-c.log 2>&1"
+        procd_set_param limits core="unlimited" nofile="1000000 1000000"
+        procd_set_param respawn ${respawn_threshold:-3600} ${respawn_timeout:-5} ${respawn_retry:-5}
         procd_set_param term_timeout 15
         procd_close_instance
     fi
 
     if [ "$server_enabled" = "1" ]; then
-        [ -e "$RUN_DIR/sing-box-s.log" ] && : > "$RUN_DIR/sing-box-s.log"
-        procd_open_instance "sing-box-s"
-        procd_set_param command "$PROG"
-        procd_append_param command run --config "$RUN_DIR/sing-box-s.json"
-        uname -r | grep -Eq "^6\.6" && procd_set_param env "QUIC_GO_DISABLE_GSO"="true"
-        procd_set_param limits core="unlimited"
-        procd_set_param limits nofile="1000000 1000000"
-        procd_set_param stderr 1
-        procd_set_param stdout 1
-        procd_set_param respawn ${respawn_threshold:-360} ${respawn_timeout:-5} ${respawn_retry:-5}
+        [ -e "$RUN_DIR/meow-s.log" ] && { true > "$RUN_DIR/meow-s.log" 2>/dev/null || true; }
+        procd_open_instance "meow-s"
+        procd_set_param command /bin/sh -c "exec $PROG -f $RUN_DIR/meow-s.yaml -d $RUN_DIR --no-external-plugins >>$RUN_DIR/meow-s.log 2>&1"
+        procd_set_param limits core="unlimited" nofile="1000000 1000000"
+        procd_set_param respawn ${respawn_threshold:-3600} ${respawn_timeout:-5} ${respawn_retry:-5}
         procd_set_param term_timeout 15
         procd_close_instance
     fi
@@ -190,27 +370,40 @@ start_service() {
     procd_set_param respawn
     procd_close_instance
 
-    case "$routing_mode" in
-    "bypass_mainland_china") [ -e "$RUN_DIR/cache.db" ] || touch "$RUN_DIR/cache.db" ;;
-    "custom") [ -d "$HP_DIR/ruleset" ] || mkdir -p "$HP_DIR/ruleset" ;;
-    esac
+    # File-type rule-providers resolve `path` relative to the meow home dir
+    # (-d $RUN_DIR): usable lists must live inside $RUN_DIR -- the
+    # convention is providers/<list>.txt, synced by sync_rule_files above.
+    # No $HP_DIR/ruleset dir is created: paths outside $RUN_DIR never
+    # resolve, so the old mkdir was a dead convention.
 
     [ "$server_enabled" = "1" ] && mkdir -p "$HP_DIR/certs"
 
-    # firewall (iptables+ipset). The flag gates the fw3 include: it must be
-    # set whenever start succeeded -- even with lan_proxy_mode=disabled, the
-    # server/tun filter accepts it installs must survive a firewall reload.
-    if sh "$HP_LUA_DIR/firewall.sh" start 2>>"$LOG_PATH"; then
-        : > "$RUN_DIR/firewall.active"
-    else
-        log "Error: firewall.sh failed; firewall rules not applied."
-    fi
-
     # DNS steering via dnsmasq conf-dir (mirrors upstream init.homeproxy):
-    # dnsmasq forwards selected domains to sing-box DNS (infra.dns_port) and,
+    # dnsmasq forwards selected domains to meow DNS (infra.dns_port) and,
     # where needed, populates an ipset the firewall matches against. The
-    # firewall.sh run above already created those ipsets.
-    if [ "$outbound_node" != "nil" ]; then
+    # firewall.sh run above already created those ipsets. NOTE: procd only
+    # registers the instances above -- the actual spawn happens when
+    # start_service returns, so for a brief window dnsmasq may forward to a
+    # not-yet-listening meow DNS port; that transient is accepted.
+    # infra.dns_redirect=0 disables the whole arm; lan_proxy_mode=disabled
+    # joins it under G3 (spec 4.1): with the steering arm uninstalled no
+    # ipsets exist, so a redirect conf would only hand LAN DNS to meow for
+    # zero gain -- and meow dying would then take LAN DNS down with it.
+    # Every "do not write" case drops stale confs first (a previous run's
+    # directives must not linger), then skips the block -- including
+    # outbound_node=nil (pure-server deployment): with no meow-c running
+    # nothing answers on the meow DNS port, so a leftover conf would
+    # SERVFAIL every LAN query (spec 4.1 truth table, nil row). A missing
+    # firewall.active (run_fw start failed) joins the same arm: the
+    # ipsets the confs would populate are incomplete, so hijacking LAN
+    # DNS would hand it to a meow with no rules to back it.
+    local dns_redirect lan_proxy_mode
+    config_get_bool dns_redirect "infra" "dns_redirect" "1"
+    config_get lan_proxy_mode "control" "lan_proxy_mode" "disabled"
+    if [ "$dns_redirect" != "1" ] || [ "$lan_proxy_mode" = "disabled" ] \
+        || [ "$outbound_node" = "nil" ] || [ ! -f "$RUN_DIR/firewall.active" ]; then
+        drop_dnsmasq_confs
+    else
         local hp_dns_port
         config_get hp_dns_port "infra" "dns_port" "5333"
         mkdir -p /tmp/dnsmasq.d
@@ -233,13 +426,13 @@ start_service() {
         done
         case "$routing_mode" in
         "bypass_mainland_china"|"custom"|"global")
-            # forward ALL queries to sing-box DNS; sing-box splits CN/non-CN.
+            # forward ALL queries to meow DNS; meow splits CN/non-CN.
             printf 'no-poll\nno-resolv\nserver=127.0.0.1#%s\n' "$hp_dns_port" > /tmp/dnsmasq.d/homeproxy_redirect_dns.conf
             ;;
         "gfwlist")
             if [ -s "$HP_DIR/resources/gfw_list.txt" ]; then
                 awk -v dp="$hp_dns_port" -v st="$gfw_sets" \
-                    '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp; if (length(st)) print "ipset=/"$0"/"st}' \
+                    '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"");sub(/\.+$/,"");sub(/^(\+\.|\*\.|\.)/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp; if (length(st)) print "ipset=/"$0"/"st}' \
                     "$HP_DIR/resources/gfw_list.txt" > /tmp/dnsmasq.d/homeproxy_gfw.conf
             else
                 log "Warning: gfw_list.txt missing -- gfwlist mode will not split traffic."
@@ -248,17 +441,17 @@ start_service() {
         "proxy_mainland_china")
             if [ -s "$HP_DIR/resources/china_list.txt" ]; then
                 awk -v dp="$hp_dns_port" \
-                    '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp}' \
+                    '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"");sub(/\.+$/,"");sub(/^(\+\.|\*\.|\.)/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp}' \
                     "$HP_DIR/resources/china_list.txt" > /tmp/dnsmasq.d/homeproxy_china_list.conf
             else
                 log "Warning: china_list.txt missing -- proxy_mainland_china DNS not split."
             fi
             ;;
         esac
-        # proxy_list.txt: always-proxy domains -> sing-box DNS + wan_proxy ipset.
+        # proxy_list.txt: always-proxy domains -> meow DNS + wan_proxy ipset.
         if [ "$routing_mode" != "custom" ] && [ -s "$HP_DIR/resources/proxy_list.txt" ]; then
             awk -v dp="$hp_dns_port" -v st="$wan_sets" \
-                '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp; if (length(st)) print "ipset=/"$0"/"st}' \
+                '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"");sub(/\.+$/,"");sub(/^(\+\.|\*\.|\.)/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp; if (length(st)) print "ipset=/"$0"/"st}' \
                 "$HP_DIR/resources/proxy_list.txt" > /tmp/dnsmasq.d/homeproxy_proxy_list.conf
         fi
         # direct_list.txt: always-direct domains -> add to wan_direct ipset so the
@@ -266,76 +459,95 @@ start_service() {
         # server= redirect: let them resolve normally and force-direct by ipset.
         if [ "$routing_mode" != "custom" ] && [ -n "$wand_sets" ] && [ -s "$HP_DIR/resources/direct_list.txt" ]; then
             awk -v st="$wand_sets" \
-                '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "ipset=/"$0"/"st}' \
+                '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"");sub(/\.+$/,"");sub(/^(\+\.|\*\.|\.)/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "ipset=/"$0"/"st}' \
                 "$HP_DIR/resources/direct_list.txt" > /tmp/dnsmasq.d/homeproxy_direct_list.conf
         fi
         /etc/init.d/dnsmasq restart >/dev/null 2>&1
     fi
 
-    log "HomeProxy started (sing-box: $("$PROG" version -n 2>/dev/null | head -1))."
+    log "HomeProxy started (meow: $("$PROG" --version 2>/dev/null | head -1))."
+    # Explicit success rc: callers distinguish 0 (running) / 2 (defined
+    # no-op) / 1 (real error) -- a failed log append must not flip a
+    # completed start into a phantom rc=1.
+    return 0
 }
 
 stop_service() {
-    # Only remove the cron entry if it actually exists (avoid unnecessary cron restart).
+    # Coalesce cron edits into a single restart.
+    local cron_changed=0
     if grep -q "#${CONF}_autosetup" /etc/crontabs/root 2>/dev/null; then
         sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>/dev/null
-        /etc/init.d/cron restart >/dev/null 2>&1
+        cron_changed=1
     fi
+    if grep -q "#${CONF}_watchdog" /etc/crontabs/root 2>/dev/null; then
+        sed -i "/#${CONF}_watchdog/d" "/etc/crontabs/root" 2>/dev/null
+        cron_changed=1
+    fi
+    [ "$cron_changed" = "1" ] && /etc/init.d/cron restart >/dev/null 2>&1
 
-    # The 2>> redirect below fails (and silently skips the whole teardown)
-    # when RUN_DIR is absent, e.g. after an unexpected /var/run cleanup.
     mkdir -p "$RUN_DIR"
-    sh "$HP_LUA_DIR/firewall.sh" stop 2>>"$LOG_PATH"
+    # Teardown order is contractual (spec 3.3): the flag gates the fw3
+    # include (firewall_include.sh only acts while it exists), so it must
+    # go FIRST -- deleting it after firewall.sh stop would leave a window
+    # where a concurrent fw3 reload re-installs rules on top of a
+    # half-torn-down chain set and orphans the jumps (G2 race).
     rm -f "$RUN_DIR/firewall.active"
+    # spec 6.6.1-4: chain jumps + chains, ipsets, policy rules/routes and the
+    # legacy tun device are all torn down inside firewall.sh stop. run_fw
+    # captures the output before logging it, so an absent RUN_DIR /
+    # unwritable LOG_PATH can no longer skip the teardown (G1), and
+    # resolve_fw still finds the script via the MiWiFi persistent path when
+    # env.sh is unreachable (G2).
+    run_fw stop
 
-    # remove dnsmasq DNS steering (any routing mode)
-    if ls /tmp/dnsmasq.d/homeproxy_*.conf >/dev/null 2>&1; then
-        rm -f /tmp/dnsmasq.d/homeproxy_*.conf
-        /etc/init.d/dnsmasq restart >/dev/null 2>&1
-    fi
+    # remove dnsmasq DNS steering (any routing mode) -- spec 6.6.5
+    drop_dnsmasq_confs
 
-    local table_mark tun_table
+    # Drain the policy routing init.d installs for the UDP-TPROXY arm
+    # (spec 6.6.3). firewall.sh stop already drains it; repeating here is
+    # idempotent and also covers rules installed without a pref by older
+    # revisions of this script.
+    local table_mark tproxy_mark
     config_load "$CONF"
     config_get table_mark "infra" "table_mark" "100"
-    config_get tun_table "infra" "tun_table" "102"
-    local tproxy_mark tun_mark
     config_get tproxy_mark "infra" "tproxy_mark" "101"
-    config_get tun_mark "infra" "tun_mark" "102"
-    # Drain duplicate ip rules (from race conditions / double-start).
     while ip rule del fwmark "$tproxy_mark" table "$table_mark" 2>/dev/null; do :; done
-    ip route del local 0.0.0.0/0 dev lo table "$table_mark" 2>/dev/null
     while ip -6 rule del fwmark "$tproxy_mark" table "$table_mark" 2>/dev/null; do :; done
-    ip -6 route del local ::/0 dev lo table "$table_mark" 2>/dev/null
-    # tun rules live in tun_table now; also drain table_mark to clean up
-    # rules written by versions that shared one table for both marks.
-    for _t in "$tun_table" "$table_mark"; do
-        while ip rule del fwmark "$tun_mark" lookup "$_t" 2>/dev/null; do :; done
-        while ip -6 rule del fwmark "$tun_mark" lookup "$_t" 2>/dev/null; do :; done
-    done
+    ip route del local 0.0.0.0/0 dev lo table "$table_mark" 2>/dev/null
+    ip route flush table "$table_mark" 2>/dev/null
+    ip -6 route flush table "$table_mark" 2>/dev/null
 
-    # Tear down the tun device (H10: was only in service_stopped, which is not
-    # called from reload_service's stop).
-    local tun_name
-    config_get tun_name "infra" "tun_name" "singtun0"
-    ip route del default dev "$tun_name" table "$tun_table" 2>/dev/null
-    ip route del default dev "$tun_name" table "$table_mark" 2>/dev/null
-    ip -6 route del default dev "$tun_name" table "$tun_table" 2>/dev/null
-    ip -6 route del default dev "$tun_name" table "$table_mark" 2>/dev/null
-    ip link set "$tun_name" down 2>/dev/null
-    ip tuntap del mode tun name "$tun_name" 2>/dev/null
+    # spec 6.6.6: generated artifacts go; logs stay. The quarantine file
+    # unsupported-nodes.json is deliberately NOT removed here: it is shared
+    # between three writers partitioned by `role`/`source` -- the generators
+    # rewrite only their own role=client/role=server partition from live UCI,
+    # while the source=subscription partition is rebuilt solely by a
+    # subscribe run -- so a stop/restart deleting it would evaporate the
+    # subscription partition until the next subscribe. The writers remove
+    # the file themselves once every partition is empty.
+    # Move active yamls to .hp-prev instead of deleting them outright: active
+    # artifacts are removed per spec 6.6.6, while restart/reload keeps the
+    # last-known-good snapshot so start_service can roll back if generation or
+    # `meow -t` fails.
+    [ -f "$RUN_DIR/meow-c.yaml" ] && mv -f "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-c.yaml.hp-prev" 2>/dev/null
+    [ -f "$RUN_DIR/meow-s.yaml" ] && mv -f "$RUN_DIR/meow-s.yaml" "$RUN_DIR/meow-s.yaml.hp-prev" 2>/dev/null
+    rm -f "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-s.yaml"
 
-    rm -f "$RUN_DIR/sing-box-c.json" "$RUN_DIR/sing-box-c.log" \
-          "$RUN_DIR/sing-box-s.json" "$RUN_DIR/sing-box-s.log"
+    # spec 3.5/6.6.4: one-shot removal of the pre-meow TUN device + its rules.
+    cleanup_legacy_tun
 
     log "Service stopped."
+    # Explicit success rc: a failed log append (absent RUN_DIR /
+    # unwritable LOG_PATH) must not flip a completed teardown into a
+    # phantom rc=1.
+    return 0
 }
 
 service_stopped() {
-    config_load "$CONF"
-    local tun_name
-    config_get tun_name "infra" "tun_name" "singtun0"
-    ip link set "$tun_name" down 2>/dev/null
-    ip tuntap del mode tun name "$tun_name" 2>/dev/null
+    # procd hook after all instances are down. NOTE: 18.06's procd never
+    # invokes service_stopped -- this is an idempotent safety net only
+    # (same one-shot legacy-TUN sweep as stop_service).
+    cleanup_legacy_tun
 }
 
 reload_service() {

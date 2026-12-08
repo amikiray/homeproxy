@@ -165,12 +165,12 @@ pre{background:#0d0f12;border:1px solid var(--bd);border-radius:7px;padding:12px
     <option value="223.6.6.6">AliDNS IPv6-first (223.6.6.6)</option>
     <option value="180.76.76.76">Baidu DNS (180.76.76.76)</option>
    </select>
-   <input id="chinaDns" placeholder="IP address (UDP direct)">
+   <input id="chinaDns" placeholder="IP, udp://|tcp://|tls://|https:// URL, or 'wan'">
   </div>
   <div class="row" style="margin-top:8px">
    <button id="applyDns" class="ghost">Apply</button>
   </div>
-  <div class="sub" style="margin-top:8px">Proxy DNS = upstream for non-CN domains, queries detour via the proxy node; bare IP/udp:// detour as UDP, tls:///https:// stay encrypted (DoT/DoH). 'wan' uses the WAN-provided resolver. China DNS = UDP direct (CN domains). Apply restarts the proxy. Unused in custom mode (dns_server sections apply).</div>
+  <div class="sub" style="margin-top:8px">Proxy DNS = upstream for non-CN domains, queries detour via the proxy node; bare IP/udp:// detour as UDP, tls:///https:// stay encrypted (DoT/DoH). 'wan' uses the WAN-provided resolver. China DNS = direct upstream for CN domains (bare IP, udp://, tcp://, tls://, https://, or 'wan'). Apply restarts the proxy. Unused in custom mode (dns_server sections apply).</div>
  </div>
 
  <div class="card">
@@ -197,7 +197,10 @@ pre{background:#0d0f12;border:1px solid var(--bd);border-radius:7px;padding:12px
 <script>
 const API='/cgi-bin/api';
 const $=id=>document.getElementById(id);
-let cfg=null,tailTimer=null,stateTimer=null,busy={},refreshing=false,pingResults=null,lastMain=null,lastMode=null,lastLan=null;
+let cfg=null,tailTimer=null,tailWanted=false,stateTimer=null,busy={},refreshing=false,pingResults=null,lastMain=null,lastMode=null,lastLan=null,dirty={};
+const EDITABLE_IDS=['directList','proxyList','directIps','proxyIps','subUrls','proxyDns','chinaDns'];
+EDITABLE_IDS.forEach(id=>$(id).addEventListener('input',()=>{dirty[id]=true}));
+function setVal(id,v,force){if(force||!dirty[id]){$(id).value=v;dirty[id]=false}}
 
 function toast(msg,ms=2600){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),ms)}
 async function api(action,opts={}){const u=API+'?action='+action+(opts.q?('&'+opts.q):'');const m=opts.method||'GET';const h={'X-Requested-With':'XMLHttpRequest'};if(m==='POST')h['Content-Type']='application/json';const r=await fetch(u,{method:m,body:opts.body,headers:h});if(!r.ok)throw new Error('HTTP '+r.status);return r.text()}
@@ -208,6 +211,7 @@ function fmtKV(o){return Object.entries(o).map(([k,v])=>`<div class="kv"><span>$
 async function loadState(){
  try{
   const s=await apiJson('state');
+  if(!s.ok){toast('state: '+(s.error||'failed'));return}
   const b=$('badge');const dis=String(s.enabled)==='0';b.className='badge '+(dis?'b-warn':(s.running?'b-on':'b-off'));b.textContent=dis?'disabled':(s.running?'running':'stopped');
   $('ver').textContent='meow '+s.version+' · MiWiFi Lua port';
   let mn=s.main_node;
@@ -230,38 +234,41 @@ async function loadState(){
   }
  }catch(e){toast('state: '+e.message)}
 }
-async function loadConfig(){
+async function loadConfig(force=false){
  try{
-  const t=await api('config');cfg=JSON.parse(t);
+  const data=await apiJson('config');
+  if(!data.ok||!data.values){toast('config: '+(data.error||'failed'));return}
+  cfg=data;
   const sel=$('node');
+  const prevSel=sel.value;
   const nodes=Object.entries(cfg.values).filter(([,v])=>v['.type']==='node').sort((a,b)=>(a[1].label||a[0]).localeCompare(b[1].label||b[0]));
   sel.innerHTML='<option value="nil">— none (nil) —</option><option value="urltest">urltest (auto)</option>'+nodes.map(([k,v])=>{
    const un=v.unsupported;
    const title=un?` title="${esc('unsupported: '+(un===true?'quarantined by generator':un))}"`:'';
    return `<option value="${esc(k)}"${title}>${esc(v.label||k)} · ${esc(v.type||'')}${un?' ⚠':''}</option>`;
   }).join('');
-  if(lastMain!==null&&[...sel.options].some(o=>o.value===lastMain))sel.value=lastMain;
+  const keepVal=(!force&&lastMain!==null&&prevSel!==lastMain)?prevSel:lastMain;
+  if(keepVal!==null&&[...sel.options].some(o=>o.value===keepVal))sel.value=keepVal;
   if(pingResults)setNodeMs(pingResults);
  }catch(e){toast('config: '+e.message)}
  await loadState();
- loadSubUrls();
- loadDns();
+ loadSubUrls(force);
+ loadDns(force);
 }
 
-function loadSubUrls(){
+function loadSubUrls(force=false){
  if(!cfg||!cfg.values)return;
  const u=cfg.values.subscription&&cfg.values.subscription.subscription_url;
- $('subUrls').value=u?(Array.isArray(u)?u:[u]).join('\n'):'';
+ setVal('subUrls',u?(Array.isArray(u)?u:[u]).join('\n'):'',force);
 }
 
-function loadDns(){
+function loadDns(force=false){
  if(!cfg||!cfg.values)return;
  const c=cfg.values.config||{};
- $('proxyDns').value=c.dns_server||'';
- $('chinaDns').value=c.china_dns_server||'';
- // Clear presets — user may have typed a custom value
- $('dnsPreset').value='';
- $('cnDnsPreset').value='';
+ setVal('proxyDns',c.dns_server||'',force);
+ setVal('chinaDns',c.china_dns_server||'',force);
+ if(force||!dirty.proxyDns)$('dnsPreset').value='';
+ if(force||!dirty.chinaDns)$('cnDnsPreset').value='';
 }
 
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}
@@ -307,34 +314,81 @@ async function applyLanProxy(){
  if(busy.applyLanProxy)return;const v=$('lanproxy').value;setBusy('applyLanProxy',true);
  try{const r=await apiJson('set_lan_proxy',{method:'POST',body:v});toast(r.ok?'LAN proxy set':('failed: '+(r.error||'')));await refresh()}catch(e){toast('set failed: '+e.message)}finally{setBusy('applyLanProxy',false)}
 }
-async function loadDomainLists(){try{const r=await apiJson('get_domain_lists');$('directList').value=r.direct||'';$('proxyList').value=r.proxy||'';$('directIps').value=r.direct_ips||'';$('proxyIps').value=r.proxy_ips||'';$('seededDirect').value=r.seeded_direct||'';$('seededProxy').value=r.seeded_proxy||''}catch(e){toast('domain lists: '+e.message)}}
-async function applyDirectList(){if(busy.applyDirect)return;const v=$('directList').value;setBusy('applyDirect',true);try{const r=await apiJson('set_direct_list',{method:'POST',body:v});toast(r.ok?'Direct list saved':('failed: '+(r.error||'')))}catch(e){toast('save failed: '+e.message)}finally{setBusy('applyDirect',false)}}
-async function applyProxyList(){if(busy.applyProxy)return;const v=$('proxyList').value;setBusy('applyProxy',true);try{const r=await apiJson('set_proxy_list',{method:'POST',body:v});toast(r.ok?'Proxy list saved':('failed: '+(r.error||'')))}catch(e){toast('save failed: '+e.message)}finally{setBusy('applyProxy',false)}}
-async function applyDirectIps(){if(busy.applyDirectIps)return;const v=$('directIps').value;setBusy('applyDirectIps',true);try{const r=await apiJson('set_direct_ips',{method:'POST',body:v});toast(r.ok?'Direct IPs saved':('failed: '+(r.error||'')));if(r.ok)setTimeout(refresh,3000)}catch(e){toast('save failed: '+e.message)}finally{setBusy('applyDirectIps',false)}}
-async function applyProxyIps(){if(busy.applyProxyIps)return;const v=$('proxyIps').value;setBusy('applyProxyIps',true);try{const r=await apiJson('set_proxy_ips',{method:'POST',body:v});toast(r.ok?'Proxy IPs saved':('failed: '+(r.error||'')));if(r.ok)setTimeout(refresh,3000)}catch(e){toast('save failed: '+e.message)}finally{setBusy('applyProxyIps',false)}}
-async function applySubUrls(){if(busy.applySubUrls)return;const v=$('subUrls').value;setBusy('applySubUrls',true);try{const r=await apiJson('set_subscription_urls',{method:'POST',body:v});toast(r.ok?('Saved '+r.count+' URL(s)'):('failed: '+(r.error||'')))}catch(e){toast('save failed: '+e.message)}finally{setBusy('applySubUrls',false)}}
-async function applyNodeLinks(){if(busy.applyNodeLinks)return;const v=$('nodeLinks').value.trim();if(!v){toast('paste at least one share link');return}setBusy('applyNodeLinks',true);try{const r=await apiJson('add_node',{method:'POST',body:v});if(r.ok){const n=(r.added||[]).length,s=(r.skipped||[]).length;toast('Added '+n+' node(s)'+(s?(', skipped '+s+' unparsed'):''));if(n){$('nodeLinks').value='';await refresh()}if(s&&r.skipped)console.log('skipped:',r.skipped)}else toast('add failed: '+(r.error||''))}catch(e){toast('add failed: '+e.message)}finally{setBusy('applyNodeLinks',false)}}
+async function loadDomainLists(force=false){
+ try{
+  const r=await apiJson('get_domain_lists');
+  if(!r.ok){toast('domain lists: '+(r.error||'failed'));return}
+  setVal('directList',r.direct||'',force);
+  setVal('proxyList',r.proxy||'',force);
+  setVal('directIps',r.direct_ips||'',force);
+  setVal('proxyIps',r.proxy_ips||'',force);
+  $('seededDirect').value=r.seeded_direct||'';
+  $('seededProxy').value=r.seeded_proxy||'';
+ }catch(e){toast('domain lists: '+e.message)}
+}
+async function applyDirectList(){if(busy.applyDirect)return;const v=$('directList').value;setBusy('applyDirect',true);try{const r=await apiJson('set_direct_list',{method:'POST',body:v});if(r.ok)dirty.directList=false;toast(r.ok?'Direct list saved':('failed: '+(r.error||'')))}catch(e){toast('save failed: '+e.message)}finally{setBusy('applyDirect',false)}}
+async function applyProxyList(){if(busy.applyProxy)return;const v=$('proxyList').value;setBusy('applyProxy',true);try{const r=await apiJson('set_proxy_list',{method:'POST',body:v});if(r.ok)dirty.proxyList=false;toast(r.ok?'Proxy list saved':('failed: '+(r.error||'')))}catch(e){toast('save failed: '+e.message)}finally{setBusy('applyProxy',false)}}
+async function applyDirectIps(){if(busy.applyDirectIps)return;const v=$('directIps').value;setBusy('applyDirectIps',true);try{const r=await apiJson('set_direct_ips',{method:'POST',body:v});if(r.ok){dirty.directIps=false;setTimeout(()=>{loadDomainLists(false);loadState()},3000)}toast(r.ok?'Direct IPs saved':('failed: '+(r.error||'')))}catch(e){toast('save failed: '+e.message)}finally{setBusy('applyDirectIps',false)}}
+async function applyProxyIps(){if(busy.applyProxyIps)return;const v=$('proxyIps').value;setBusy('applyProxyIps',true);try{const r=await apiJson('set_proxy_ips',{method:'POST',body:v});if(r.ok){dirty.proxyIps=false;setTimeout(()=>{loadDomainLists(false);loadState()},3000)}toast(r.ok?'Proxy IPs saved':('failed: '+(r.error||'')))}catch(e){toast('save failed: '+e.message)}finally{setBusy('applyProxyIps',false)}}
+async function applySubUrls(){if(busy.applySubUrls)return;const v=$('subUrls').value;setBusy('applySubUrls',true);try{const r=await apiJson('set_subscription_urls',{method:'POST',body:v});if(r.ok)dirty.subUrls=false;toast(r.ok?('Saved '+r.count+' URL(s)'):('failed: '+(r.error||'')))}catch(e){toast('save failed: '+e.message)}finally{setBusy('applySubUrls',false)}}
+async function applyNodeLinks(){
+ if(busy.applyNodeLinks)return;
+ const v=$('nodeLinks').value.trim();
+ if(!v){toast('paste at least one share link');return}
+ setBusy('applyNodeLinks',true);
+ try{
+  const r=await apiJson('add_node',{method:'POST',body:v});
+  if(r.ok){
+   const n=(r.added||[]).length,s=(r.skipped||[]).length,rej=r.rejected||[];
+   toast('Added '+n+' node(s)'+(rej.length?(', '+rej.length+' rejected'):(s?(', skipped '+s):'')));
+   if(rej.length){
+    $('actOut').style.display='block';
+    $('actOut').textContent=rej.map(x=>`[rejected] ${x.input||'?'} (${x.type||'?'}): ${x.reason||'invalid'}`).join('\n');
+   }
+   if(n){$('nodeLinks').value='';await refresh(false)}
+  }else toast('add failed: '+(r.error||''));
+ }catch(e){toast('add failed: '+e.message)}
+ finally{setBusy('applyNodeLinks',false)}
+}
 async function applyDns(){
  if(busy.applyDns)return;setBusy('applyDns',true);
  const p=$('proxyDns').value,c=$('chinaDns').value;
- try{const r=await apiJson('set_dns',{method:'POST',body:p+'\n'+c});toast(r.ok?'DNS set, restarting…':'failed: '+(r.error||''));if(r.ok)await refresh()}catch(e){toast('DNS set failed: '+e.message)}finally{setBusy('applyDns',false)}}
+ try{
+  const r=await apiJson('set_dns',{method:'POST',body:p+'\n'+c});
+  toast(r.ok?'DNS set, restarting…':'failed: '+(r.error||''));
+  if(r.ok){dirty.proxyDns=false;dirty.chinaDns=false;await refresh(false)}
+ }catch(e){toast('DNS set failed: '+e.message)}
+ finally{setBusy('applyDns',false)}
+}
 async function doSubscribe(){
  if(busy.btnSub)return;setBusy('btnSub',true);$('actOut').style.display='block';$('actOut').textContent='updating subscription…';
- try{const r=await apiJson('subscribe',{method:'POST'});$('actOut').textContent=r.output||(r.ok?'done':('error: '+(r.error||'')));toast(r.ok?'Subscription updated':('subscription failed: '+(r.error||'')));await refresh()}catch(e){$('actOut').textContent='error: '+e.message}finally{setBusy('btnSub',false)}
+ try{const r=await apiJson('subscribe',{method:'POST'});$('actOut').textContent=r.output||(r.ok?'done':('error: '+(r.error||'')));toast(r.ok?'Subscription updated':('subscription failed: '+(r.error||'')));await refresh(false)}catch(e){$('actOut').textContent='error: '+e.message}finally{setBusy('btnSub',false)}
 }
 async function doRestart(){
  if(busy.btnRestart)return;setBusy('btnRestart',true);toast('restarting…');
- try{const r=await apiJson('restart',{method:'POST'});if(r.ok){toast('proxy restarted');setTimeout(refresh,1500)}else toast('restart failed: '+(r.error||''))}catch(e){toast('restart failed: '+e.message)}finally{setBusy('btnRestart',false)}
+ try{const r=await apiJson('restart',{method:'POST'});if(r.ok){toast('proxy restarted');setTimeout(()=>refresh(false),1500)}else toast('restart failed: '+(r.error||''))}catch(e){toast('restart failed: '+e.message)}finally{setBusy('btnRestart',false)}
 }
 async function loadLog(){
- const t=await api('log',{q:'lines=120'});$('log').textContent=t||'(empty)'
+ $('logSpin').style.display='inline-block';
+ try{const t=await api('log',{q:'lines=120'});$('log').textContent=t||'(empty)'}
+ finally{$('logSpin').style.display='none'}
 }
 function toggleTail(){
- if(tailTimer){clearInterval(tailTimer);tailTimer=null;$('btnTail').textContent='Auto-tail: off';$('btnTail').classList.add('ghost')}
- else{tailTimer=setInterval(loadLog,4000);$('btnTail').textContent='Auto-tail: on';loadLog()}
+ if(tailWanted){
+  tailWanted=false;
+  if(tailTimer){clearInterval(tailTimer);tailTimer=null}
+  $('btnTail').textContent='Auto-tail: off';
+  $('btnTail').classList.add('ghost');
+ }else{
+  tailWanted=true;
+  tailTimer=setInterval(loadLog,4000);
+  $('btnTail').textContent='Auto-tail: on';
+  $('btnTail').classList.remove('ghost');
+  loadLog();
+ }
 }
 
-async function refresh(){if(refreshing)return;refreshing=true;try{await Promise.all([loadConfig(),loadDomainLists(),loadLog()])}finally{refreshing=false}}
+async function refresh(force=false){if(refreshing)return;refreshing=true;try{await Promise.all([loadConfig(force),loadDomainLists(force),loadLog()])}finally{refreshing=false}}
 
 $('btnPing').onclick=pingNodes;
 $('btnConn').onclick=testConn;
@@ -348,19 +402,24 @@ $('applyProxyIps').onclick=applyProxyIps;
 $('applySubUrls').onclick=applySubUrls;
 $('applyNodeLinks').onclick=applyNodeLinks;
 $('applyDns').onclick=applyDns;
-$('dnsPreset').onchange=function(){if(this.value)$('proxyDns').value=this.value};
-$('cnDnsPreset').onchange=function(){if(this.value)$('chinaDns').value=this.value};
+$('dnsPreset').onchange=function(){if(this.value){$('proxyDns').value=this.value;dirty.proxyDns=true}};
+$('cnDnsPreset').onchange=function(){if(this.value){$('chinaDns').value=this.value;dirty.chinaDns=true}};
 $('btnSub').onclick=doSubscribe;
 $('btnRestart').onclick=doRestart;
-$('btnRefresh').onclick=refresh;
+$('btnRefresh').onclick=()=>refresh(true);
 $('btnLog').onclick=loadLog;
 $('btnTail').onclick=toggleTail;
 
-refresh();
+refresh(true);
 stateTimer=setInterval(loadState,5000);
 document.addEventListener('visibilitychange',()=>{
- if(document.hidden){if(stateTimer){clearInterval(stateTimer);stateTimer=null}}
- else if(!stateTimer){loadState();stateTimer=setInterval(loadState,5000)}
+ if(document.hidden){
+  if(stateTimer){clearInterval(stateTimer);stateTimer=null}
+  if(tailTimer){clearInterval(tailTimer);tailTimer=null}
+ }else{
+  if(!stateTimer){loadState();stateTimer=setInterval(loadState,5000)}
+  if(tailWanted&&!tailTimer){loadLog();tailTimer=setInterval(loadLog,4000)}
+ }
 });
 </script>
 </body>

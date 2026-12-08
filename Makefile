@@ -25,6 +25,7 @@ define Package/homeproxy
   PKGARCH:=$(PKGARCH)
   DEPENDS:= \
 	+lua \
+	+luasocket \
 	+libuci-lua \
 	+luci-lib-jsonc \
 	+iptables \
@@ -76,6 +77,7 @@ define Package/homeproxy/install
 	$(INSTALL_BIN) ./root/usr/bin/homeproxy $(1)/usr/bin/homeproxy
 	$(INSTALL_BIN) ./root/usr/lib/homeproxy/firewall.sh $(1)/usr/lib/homeproxy/firewall.sh
 	$(INSTALL_BIN) ./root/usr/lib/homeproxy/firewall_include.sh $(1)/usr/lib/homeproxy/firewall_include.sh
+	$(INSTALL_DATA) ./root/usr/lib/homeproxy/common.sh $(1)/usr/lib/homeproxy/common.sh
 	$(INSTALL_BIN) ./root/etc/homeproxy/scripts/boot_restore.sh $(1)/etc/homeproxy/scripts/boot_restore.sh
 	$(INSTALL_BIN) ./root/etc/homeproxy/scripts/clean_log.sh $(1)/etc/homeproxy/scripts/clean_log.sh
 	$(INSTALL_BIN) ./root/etc/homeproxy/scripts/update_crond.sh $(1)/etc/homeproxy/scripts/update_crond.sh

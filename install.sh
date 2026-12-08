@@ -79,7 +79,25 @@ die() { echo "[hp-install] ERROR: $*" >&2; exit 1; }
 # and the in-place file swaps. mkdir is atomic on busybox.
 LOCK=/tmp/homeproxy-install.lock
 mkdir "$LOCK" 2>/dev/null || die "another install is already running (lock: $LOCK)"
-trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+WORK=/tmp/hp_install_src
+MEOW_STAGE=/tmp/hp_meow
+MUTATED=0
+DONE=0
+UPGRADE=0
+on_exit() {
+    rm -rf "$WORK" "$MEOW_STAGE" 2>/dev/null
+    if [ "$DONE" = 0 ] && [ "$MUTATED" = 1 ]; then
+        if [ "$UPGRADE" = 1 ]; then
+            do_rollback
+        else
+            cleanup_volatile
+        fi
+    fi
+    rmdir "$LOCK" 2>/dev/null
+}
+trap 'on_exit' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 
 # fetch <url> <out_file>  (curl preferred, wget fallback)
 # Enforces HTTPS-only (C5). Callers verify integrity via verify_checksum (C2).
@@ -171,11 +189,6 @@ command -v lua >/dev/null 2>&1 || die "lua not found (homeproxy needs lua 5.1)"
 command -v iptables >/dev/null 2>&1 || log "WARN: iptables missing -- tproxy steering will fail"
 command -v ipset >/dev/null 2>&1    || log "WARN: ipset missing -- CN bypass will fail"
 
-# Error-aware EXIT trap: if the script dies after backup but before successful
-# completion, trigger auto-rollback for upgrades (C4).  DONE=1 is set only at
-# the final successful exit.
-DONE=0
-
 # -- rollback (restore last backup) -----------------------------------------
 do_rollback() {
     log "rolling back to previous install..."
@@ -243,21 +256,23 @@ sync_extra_bins() {
         esac
         case "$_dst" in /*) ;; *) continue ;; esac
         [ -d "${_dst%/*}" ] || continue
+        [ "$MEOW_BIN" -ef "$_dst" ] && continue
         ln -f "$MEOW_BIN" "$_dst" \
             && log "meow hardlink restored: $_dst -> $MEOW_BIN" \
             || log "WARN: could not hardlink $_dst (companion binary may drift)"
     done
 }
 
-# Restore the pre-install meow binary if we stashed one.
+# Restore the pre-install meow binary atomically on the same filesystem.
 restore_meow() {
     if [ -f "$MEOW_BACKUP" ]; then
-        if cp -f "$MEOW_BACKUP" "$MEOW_BIN" 2>/dev/null && chmod 755 "$MEOW_BIN"; then
+        if cp -f "$MEOW_BACKUP" "$MEOW_BIN.tmp" 2>/dev/null \
+            && chmod 755 "$MEOW_BIN.tmp" \
+            && mv -f "$MEOW_BIN.tmp" "$MEOW_BIN" 2>/dev/null; then
             log "meow binary restored."
-            # cp -f is unlink+create too: MEOW_BIN got a fresh inode, so
-            # companion hardlinks must be re-pinned on every rollback path too.
             sync_extra_bins
         else
+            rm -f "$MEOW_BIN.tmp" 2>/dev/null
             log "WARN: could not restore meow binary."
         fi
         rm -f "$MEOW_BACKUP"
@@ -279,21 +294,94 @@ cleanup_volatile() {
 }
 
 if [ "$ROLLBACK" = 1 ]; then
+    [ -f "$BACKUP_TAR" ] && [ -s "$BACKUP_TAR" ] \
+        || die "no backup found at $BACKUP_TAR -- refusing to destroy current installation"
     do_rollback
-    DONE=1  # Prevent EXIT trap from triggering a second rollback (F2).
+    DONE=1
     exit 0
 fi
 
-# -- upgrade detection + backup ---------------------------------------------
-UPGRADE=0
+# -- Phase 1: Validate inputs & stage ALL artifacts BEFORE touching live fs --
+[ -n "$SRC" ] || die "no source: pass a URL/path arg or set HP_SRC_URL"
+
+rm -rf "$WORK" "$MEOW_STAGE"; mkdir -p "$WORK"
+case "$SRC" in
+    https://*)
+        log "downloading source: $SRC"
+        fetch "$SRC" "$WORK/src.tar.gz"
+        verify_checksum "$WORK/src.tar.gz" "${HP_DOWNLOAD_SHA256:-}"
+        safe_extract "$WORK/src.tar.gz" "$WORK"
+        rm -f "$WORK/src.tar.gz"
+        ;;
+    *)
+        if [ -d "$SRC" ]; then
+            cp -a "$SRC"/. "$WORK"/ || die "failed to copy source dir: $SRC (tmpfs full?)"
+            _l=$(find "$WORK" -type l 2>/dev/null | head -n 1)
+            [ -z "$_l" ] || die "source dir contains a symlink, refusing: $_l"
+        elif [ -f "$SRC" ]; then
+            safe_extract "$SRC" "$WORK"
+        else
+            die "source not found: $SRC"
+        fi
+        ;;
+esac
+
+ROOT=""
+for d in "$WORK" "$WORK"/* "$WORK"/*/*; do
+    [ -f "$d/root/usr/lib/homeproxy/homeproxy.lua" ] && { ROOT="$d/root"; break; }
+done
+[ -n "$ROOT" ] || { [ -f "$WORK/usr/lib/homeproxy/homeproxy.lua" ] && ROOT="$WORK"; }
+[ -n "$ROOT" ] || die "could not locate repo root/ tree in archive"
+log "source root: $ROOT"
+
+need_meow() {
+    meow_cur=""
+    if [ -x "$MEOW_BIN" ]; then
+        meow_cur=$("$MEOW_BIN" --version 2>/dev/null | sed -n 's/^meow //p' | head -n1)
+    elif command -v meow >/dev/null 2>&1; then
+        meow_cur=$(meow --version 2>/dev/null | sed -n 's/^meow //p' | head -n1)
+    else
+        return 0
+    fi
+    [ -n "${HP_MEOW_URL:-}" ] && return 0
+    case "$meow_cur" in
+        0.24*) return 1 ;;
+    esac
+    return 0
+}
+
+STAGED_MEOW=""
+if need_meow; then
+    log "staging meow v${MEOW_VER} (current: ${meow_cur:-none})..."
+    mkdir -p "$MEOW_DIR" "$MEOW_STAGE"
+    url=${HP_MEOW_URL:-$MEOW_URL_DEFAULT}
+    fetch "$url" "$MEOW_STAGE/meow.dl"
+    verify_checksum "$MEOW_STAGE/meow.dl" "${HP_MEOW_SHA256:-$MEOW_SHA256}"
+    if tar_members "$MEOW_STAGE/meow.dl" >/dev/null 2>&1; then
+        safe_extract "$MEOW_STAGE/meow.dl" "$MEOW_STAGE"
+        rm -f "$MEOW_STAGE/meow.dl"   # free tmpfs before space check / swap
+        STAGED_MEOW=$(find "$MEOW_STAGE" -type f -name meow | head -n1)
+        [ -n "$STAGED_MEOW" ] || die "meow binary not found in archive"
+    else
+        STAGED_MEOW="$MEOW_STAGE/meow.dl"
+    fi
+    chmod 755 "$STAGED_MEOW"
+    "$STAGED_MEOW" --version >/dev/null 2>&1 || die "downloaded meow fails to execute -- keeping existing binary"
+    sz=$(wc -c < "$STAGED_MEOW" | tr -d ' ')
+    free=$(POSIXLY_CORRECT= df -Pk "$(dirname "$MEOW_BIN")" | awk 'NR==2{print $4}')
+    case "$sz" in ''|*[!0-9]*) die "cannot measure size of $STAGED_MEOW" ;; esac
+    case "$free" in ''|*[!0-9]*) die "cannot read free space on $(dirname "$MEOW_BIN")" ;; esac
+    sz_kb=$(( (sz + 1023) / 1024 ))
+    [ "$free" -lt $((sz_kb + 512)) ] && \
+        die "not enough space on $(dirname "$MEOW_BIN") for meow ($((sz_kb + 512))KB needed incl. 512KB margin, ${free}KB free)"
+fi
+
+# -- Phase 2: Upgrade detection & backup (still zero live mutations) ---------
 [ -f "$LIB/generate_client.lua" ] && UPGRADE=1
 log "mode: $([ "$UPGRADE" = 1 ] && echo upgrade || echo fresh-install)"
 
 HP_FW_INC=$(uci -q get firewall.homeproxy 2>/dev/null || echo "")
 HP_FW_PATH=$(uci -q get firewall.homeproxy.path 2>/dev/null || echo "")
-# Probe for a running proxy BEFORE the swap: meow (current) OR a legacy
-# sing-box left over from a pre-meow install (U8-1) -- otherwise an upgrade
-# that later rolls back would not restart the still-running old service.
 if ps w 2>/dev/null | grep -q '[m]eow -f /var/run/homeproxy/meow-' \
     || ps w 2>/dev/null | grep -q '[s]ing-box run'; then
     HP_WAS_RUNNING=yes
@@ -301,9 +389,6 @@ else
     HP_WAS_RUNNING=no
 fi
 
-# backup code+config+symlinks only. We list the code subdirs explicitly so
-# the bulky resources/ (geodata) is NEVER captured -- avoids doubling ubifs use
-# and does not depend on busybox --exclude matching member names.
 paths=""
 for p in /etc/init.d/homeproxy /etc/init.d/homeproxy-web /etc/config/homeproxy \
          /etc/homeproxy \
@@ -312,8 +397,6 @@ for p in /etc/init.d/homeproxy /etc/init.d/homeproxy-web /etc/config/homeproxy \
          /etc/profile.d/homeproxy.sh; do
     [ -e "$p" ] && paths="$paths $p"
 done
-# For upgrades: a failed backup must abort (H13). For fresh installs, an empty
-# backup is acceptable (nothing to restore).
 if [ "$UPGRADE" = 1 ] && [ -n "$paths" ]; then
     tar -C / -czf "$BACKUP_TAR" $paths 2>/dev/null
     if [ $? -ne 0 ] || [ ! -s "$BACKUP_TAR" ]; then
@@ -332,133 +415,30 @@ EOF
 mv "$BACKUP_META.tmp" "$BACKUP_META"
 log "backup saved: $BACKUP_TAR"
 
-# -- meow (install missing / upgrade to the pinned version) ------------------
-# Install when: HP_MEOW_URL explicitly requests it, no meow binary resolves
-# (neither $MEOW_BIN nor `command -v meow`), or the resolved binary is not the
-# pinned 0.24 series. Sets meow_cur for the caller's log line.
-need_meow() {
-    meow_cur=""
-    # Always probe the installed version FIRST so the caller's log line can
-    # report it ("current: X") even on a forced HP_MEOW_URL reinstall (U8-12).
-    if [ -x "$MEOW_BIN" ]; then
-        # "meow --version" first line looks like "meow 0.24.0" (clap).
-        meow_cur=$("$MEOW_BIN" --version 2>/dev/null | sed -n 's/^meow //p' | head -n1)
-    elif command -v meow >/dev/null 2>&1; then
-        meow_cur=$(meow --version 2>/dev/null | sed -n 's/^meow //p' | head -n1)
-    else
-        return 0   # `command -v meow` finds nothing -> install
-    fi
-    [ -n "${HP_MEOW_URL:-}" ] && return 0   # explicit URL -> always (re)install
-    case "$meow_cur" in
-        0.24*) return 1 ;;   # pinned series already present -> skip
-    esac
-    return 0
-}
-if need_meow; then
-    log "installing meow v${MEOW_VER} (current: ${meow_cur:-none})..."
-    mkdir -p "$MEOW_DIR" /tmp/hp_meow
-    url=${HP_MEOW_URL:-$MEOW_URL_DEFAULT}
-    # Fetch under a neutral name: the payload may be a tarball OR a bare
-    # executable (file:// push of a locally built meow binary, U8-4).
-    fetch "$url" /tmp/hp_meow/meow.dl
-    verify_checksum /tmp/hp_meow/meow.dl "${HP_MEOW_SHA256:-$MEOW_SHA256}"
-    if tar_members /tmp/hp_meow/meow.dl >/dev/null 2>&1; then
-        safe_extract /tmp/hp_meow/meow.dl /tmp/hp_meow
-        m=$(find /tmp/hp_meow -type f -name meow | head -n1)
-        [ -n "$m" ] || die "meow binary not found in archive"
-    else
-        # Non-tar input -> the downloaded file IS the meow binary; it still
-        # goes through the same --version smoke test before the swap below.
-        m=/tmp/hp_meow/meow.dl
-    fi
-    chmod 755 "$m"
-    # Sanity-run before swapping: a truncated/corrupt download must never
-    # replace a working binary (mv below is a cross-device copy, not atomic).
-    "$m" --version >/dev/null 2>&1 || die "downloaded meow fails to execute -- keeping existing binary"
-    # Pre-write space gate (fail-closed): UBIFS reclaims deleted blocks
-    # lazily (GC delay), so the room an overwrite frees cannot be counted --
-    # require the FULL new size before touching the old binary. A failed probe
-    # dies too; no restore_meow -- the old binary is still untouched. All math
-    # stays in KB (a bytes-side free*1024 could overflow 32-bit arithmetic and
-    # misreport), df -Pk gives one unwrapped line (POSIXLY_CORRECT= keeps -k
-    # pinned at 1K blocks against an inherited env), and +512KB slack absorbs
-    # a post-probe shrink (TOCTOU).
-    sz=$(wc -c < "$m" | tr -d ' ')
-    free=$(POSIXLY_CORRECT= df -Pk "$(dirname "$MEOW_BIN")" | awk 'NR==2{print $4}')
-    case "$sz" in ''|*[!0-9]*) die "cannot measure size of $m" ;; esac
-    case "$free" in ''|*[!0-9]*) die "cannot read free space on $(dirname "$MEOW_BIN")" ;; esac
-    sz_kb=$(( (sz + 1023) / 1024 ))
-    [ "$free" -lt $((sz_kb + 512)) ] && \
-        die "not enough space on $(dirname "$MEOW_BIN") for meow ($((sz_kb + 512))KB needed incl. 512KB margin, ${free}KB free)"
-    # Keep the working binary on tmpfs so rollback can restore it -- the
-    # backup tarball deliberately excludes it (too large for ubifs). Fail
-    # closed on copy error: a swap with no rollback path must not touch the
-    # only working binary.
-    if [ -x "$MEOW_BIN" ]; then
-        # Drop any stash a previously died run may have left first: a
-        # truncated leftover must never surface as the rollback source.
-        rm -f "$MEOW_BACKUP"
-        cp -f "$MEOW_BIN" "$MEOW_BACKUP" 2>/dev/null \
-            || die "meow backup copy to tmpfs failed -- refusing to swap without rollback"
-    fi
-    # mv is a cross-device copy (/tmp tmpfs -> /data ubifs), NOT atomic: a
-    # partial copy would leave a truncated binary in place, so on failure
-    # restore the stashed previous binary immediately (U8-3).
-    mv -f "$m" "$MEOW_BIN" || { restore_meow; die "failed to install meow binary"; }
-    chmod 755 "$MEOW_BIN"
-    # The mv gave MEOW_BIN a fresh inode -- re-pin any configured companion
-    # hardlinks (HP_MEOW_HARDLINKS) so they stay on the same binary.
+if [ -n "$STAGED_MEOW" ] && [ -x "$MEOW_BIN" ]; then
+    rm -f "$MEOW_BACKUP"
+    cp -f "$MEOW_BIN" "$MEOW_BACKUP" 2>/dev/null \
+        || die "meow backup copy to tmpfs failed -- refusing to swap without rollback"
+fi
+
+# -- Phase 3: Arm rollback/cleanup trap and apply changes --------------------
+MUTATED=1
+
+if [ -n "$STAGED_MEOW" ]; then
+    # Copy onto target filesystem first, smoke-test, then atomic same-FS rename.
+    rm -f "$MEOW_BIN.tmp"
+    cp -f "$STAGED_MEOW" "$MEOW_BIN.tmp" 2>/dev/null \
+        && chmod 755 "$MEOW_BIN.tmp" \
+        && "$MEOW_BIN.tmp" --version >/dev/null 2>&1 \
+        && mv -f "$MEOW_BIN.tmp" "$MEOW_BIN" \
+        || { rm -f "$MEOW_BIN.tmp"; die "failed to install meow binary"; }
     sync_extra_bins
-    "$MEOW_BIN" --version >/dev/null 2>&1 || {
-        restore_meow
-        die "installed meow fails to execute -- restored previous binary"
-    }
-    rm -rf /tmp/hp_meow
+    rm -rf "$MEOW_STAGE"
     log "meow installed: $MEOW_BIN"
 fi
 
-# Idempotent heal: re-pin companion hardlinks even when this run did not swap
-# meow -- a link broken by an older installer's cross-device cp/mv is repaired
-# here on the normal path only (never in trap/rollback-only code). No-op when
-# HP_MEOW_HARDLINKS is unset or meow is absent.
+# Idempotent heal for companion hardlinks even when meow was not swapped.
 sync_extra_bins
-
-# -- fetch + extract homeproxy source ---------------------------------------
-[ -n "$SRC" ] || die "no source: pass a URL/path arg or set HP_SRC_URL"
-WORK=/tmp/hp_install_src
-rm -rf "$WORK" /tmp/hp_meow; mkdir -p "$WORK"
-# EXIT trap: clean temp dirs always; trigger rollback if upgrade failed mid-way (C4).
-trap 'rm -rf "$WORK" /tmp/hp_meow 2>/dev/null; [ "$DONE" = 0 ] && [ "${UPGRADE:-0}" = 1 ] && do_rollback; rmdir "$LOCK" 2>/dev/null' EXIT
-case "$SRC" in
-    https://*)
-        log "downloading source: $SRC"
-        fetch "$SRC" "$WORK/src.tar.gz"
-        verify_checksum "$WORK/src.tar.gz" "${HP_DOWNLOAD_SHA256:-}"
-        safe_extract "$WORK/src.tar.gz" "$WORK"
-        ;;
-    *)
-        if [ -d "$SRC" ]; then
-            cp -a "$SRC"/. "$WORK"/
-            # A local directory can still contain links pointing outside the
-            # tree -- reject them rather than trusting the path.
-            _l=$(find "$WORK" -type l 2>/dev/null | head -n 1)
-            [ -z "$_l" ] || die "source dir contains a symlink, refusing: $_l"
-        elif [ -f "$SRC" ]; then
-            safe_extract "$SRC" "$WORK"
-        else
-            die "source not found: $SRC"
-        fi
-        ;;
-esac
-
-# locate repo root/ tree (top-level or nested one/two levels deep)
-ROOT=""
-for d in "$WORK" "$WORK"/* "$WORK"/*/*; do
-    [ -f "$d/root/usr/lib/homeproxy/homeproxy.lua" ] && { ROOT="$d/root"; break; }
-done
-[ -n "$ROOT" ] || { [ -f "$WORK/usr/lib/homeproxy/homeproxy.lua" ] && ROOT="$WORK"; }
-[ -n "$ROOT" ] || die "could not locate repo root/ tree in archive"
-log "source root: $ROOT"
 
 # -- generate runtime path overrides (env.sh) -------------------------------
 # No deploy-time patching: scripts source /etc/homeproxy/env.sh (-> $HP_BASE
@@ -509,7 +489,8 @@ for f in "$ROOT"/usr/lib/homeproxy/*.lua; do
     [ -f "$f" ] || continue
     install_file "$f" "$LIB/$(basename "$f")" 644 always
 done
-# Shell scripts get 755 directly.
+# Shell libraries & scripts.
+install_file "$ROOT/usr/lib/homeproxy/common.sh" "$LIB/common.sh" 644 always
 for f in firewall.sh firewall_include.sh; do
     install_file "$ROOT/usr/lib/homeproxy/$f" "$LIB/$f" 755 always
 done
@@ -560,29 +541,11 @@ log "stopping services for migration..."
 /etc/init.d/homeproxy-web stop 2>/dev/null
 
 log "running config migration..."
-_RUN_DIR=/var/run/homeproxy
-_LK_DIR="$_RUN_DIR/uci-write.lock.d"
-mkdir -p "$_RUN_DIR" 2>/dev/null
-_held=0; _i=0
-while [ "$_i" -lt 15 ]; do
-    if mkdir "$_LK_DIR" 2>/dev/null; then
-        echo $$ >"$_LK_DIR/pid" 2>/dev/null
-        _held=1; break
-    fi
-    _p=$(cat "$_LK_DIR/pid" 2>/dev/null)
-    case "$_p" in ''|*[!0-9]*) _p= ;; esac
-    if [ -n "$_p" ]; then
-        kill -0 "$_p" 2>/dev/null || { rm -f "$_LK_DIR/pid"; rmdir "$_LK_DIR" 2>/dev/null; }
-    else
-        _mt=$(stat -c %Y "$_LK_DIR" 2>/dev/null) || _mt=0
-        [ "${_mt:-0}" -gt 0 ] && [ $(($(date +%s) - _mt)) -gt 120 ] && rmdir "$_LK_DIR" 2>/dev/null
-    fi
-    _i=$((_i + 1))
-    sleep 1
-done
-if [ "$_held" = 1 ]; then
+. "$LIB/common.sh"
+_LK_DIR="/var/run/homeproxy/uci-write.lock.d"
+if hp_lock_acquire "$_LK_DIR" 15 120; then
     HP_LUAPATH="$LIB" lua "$LIB/migrate_config.lua" >>"$LOG" 2>&1 || log "WARN: migration rc=$?"
-    rm -f "$_LK_DIR/pid"; rmdir "$_LK_DIR" 2>/dev/null
+    hp_lock_release "$_LK_DIR"
 else
     log "WARN: uci lock busy -- skipped migration (init.d retries on start)"
 fi
@@ -592,25 +555,7 @@ log "starting services..."
 /etc/init.d/homeproxy-web start >>"$LOG" 2>&1
 
 # -- verify within TIMEOUT seconds -----------------------------------------
-# A stock-config install legitimately runs no meow instance (no node
-# configured, server disabled) -- "installed, awaiting configuration" is a
-# success state, so verify the web UI instead of a process that will never
-# exist. Mirrors the start conditions in init.d/homeproxy.
-#
-# uci truth-table helper (same vocabulary as config_get_bool): only
-# {1,yes,on,true,enabled} are true; every other spelling -- including
-# garbage values -- is false. The absent/empty default is each caller's
-# choice (config.enabled defaults on, the server switches default off).
-bool_on() {
-    case "$1" in
-        1|yes|on|true|enabled) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-# Master switch first (spec 7.2): config.enabled absent/empty = enabled;
-# any other value disables the whole service. An explicit disabled must
-# NOT be overturned by the HP_WAS_RUNNING upgrade override below.
+# bool_on / proc_running are already loaded from $LIB/common.sh above.
 hp_disabled=0
 _en=$(uci -q get homeproxy.config.enabled 2>/dev/null)
 if [ -n "$_en" ] && ! bool_on "$_en"; then hp_disabled=1; fi
@@ -643,22 +588,9 @@ meow_expected=0
 # the master switch was explicitly turned off.
 [ "$hp_disabled" = 0 ] && [ "$HP_WAS_RUNNING" = "yes" ] && meow_expected=1
 
-# yaml set the stage-1 probe should look for. Empty means "meow was
-# running before but nothing is expected now" -> any meow- instance.
 exp_yamls=""
 [ "$expect_c" = 1 ] && exp_yamls="$exp_yamls meow-c.yaml"
 [ "$expect_s" = 1 ] && exp_yamls="$exp_yamls meow-s.yaml"
-
-# Process probe: prefer pgrep -f; busybox builds may ship without it, so fall
-# back to `ps w | grep` (the bracket patterns below keep grep from matching
-# its own command line in the ps output). (U8-5)
-proc_running() {
-    if command -v pgrep >/dev/null 2>&1; then
-        pgrep -f "$1" >/dev/null 2>&1
-    else
-        ps w 2>/dev/null | grep -q "$1"
-    fi
-}
 
 # Stage-2 probe (meow_expected=1 only): an end-to-end fetch through the mixed
 # port proves "meow + node + upstream" all work -- a process that starts but
@@ -684,16 +616,18 @@ if [ "$meow_expected" = 0 ]; then
     done
     [ "$ok" = 1 ] && log "installed (unconfigured): web UI up, add a node to start proxying."
 else
-    # Stage 1: wait for a meow process from the EXPECTED yaml set -- any
-    # one expected instance up counts, an orphan outside the set does not.
-    # With no yaml expectation (HP_WAS_RUNNING alone) fall back to the
-    # legacy meow- prefix probe.
+    # Stage 1: wait for ALL expected meow instances (e.g. both meow-c and
+    # meow-s when both are enabled) so a failed server does not slip past.
     log "verifying meow start (${TIMEOUT}s)..."
     while [ "$i" -lt "$TIMEOUT" ]; do
         if [ -n "$exp_yamls" ]; then
+            _all_up=1
             for _y in $exp_yamls; do
-                if proc_running "[m]eow -f /var/run/homeproxy/$_y"; then ok=1; break; fi
+                if ! proc_running "[m]eow -f /var/run/homeproxy/$_y"; then
+                    _all_up=0; break
+                fi
             done
+            [ "$_all_up" = 1 ] && ok=1
         elif proc_running '[m]eow -f /var/run/homeproxy/meow-'; then
             ok=1
         fi
@@ -733,14 +667,15 @@ fi
 if [ "$ok" = 1 ]; then
     touch "$CONFIRM_FILE"
     rm -f "$BACKUP_TAR" "$BACKUP_META" "$MEOW_BACKUP"
-    lip=$(uci -q get network.lan.ipaddr 2>/dev/null || echo 192.168.31.1)
+    lip=$(uci -q get network.lan.ipaddr 2>/dev/null | awk '{sub(/\/.*/,"",$1); print $1}')
+    [ -n "$lip" ] || lip=192.168.31.1
     if [ "$meow_expected" = 1 ]; then
         log "OK meow running. install/upgrade complete."
     else
         log "OK install complete (proxy starts once a node is configured)."
     fi
     log "  CLI: $BIN/homeproxy"
-    log "  Web: http://${lip}:8910/"
+    log "  Web: http://${lip}:${HP_WEBUI_PORT:-8910}/"
     log "  Log: $LOG (tail -f)"
     DONE=1
     exit 0

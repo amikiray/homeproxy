@@ -11,25 +11,6 @@ local hp   = require("homeproxy")
 local sp   = require("subscription_parser")
 local uci  = require("uci").cursor(os.getenv("HP_CONFDIR") or "/etc/config")
 
--- Same dual-source JSON resolution as homeproxy.lua: whichever module it
--- bound is already in package.loaded, so this reuses that instance. Needed
--- for scalar/array encoding at the nameserver-policy emission point (tail).
-local json
-do
-	local ok, mod = pcall(require, "luci.json")
-	if ok and type(mod) == "table" then
-		json = mod
-	else
-		local ok2, jc = pcall(require, "luci.jsonc")
-		if ok2 and type(jc) == "table" then
-			json = { encode = function(t) return jc.stringify(t) end }
-		end
-	end
-end
-if not json then
-	error("no JSON module available (need luci.json or luci.jsonc)")
-end
-
 local UCICONFIG = "homeproxy"
 uci:load(UCICONFIG)
 
@@ -78,20 +59,9 @@ local function warn(fmt, ...)
 	io.stderr:write("homeproxy: WARNING: " .. msg .. "\n")
 end
 
--- Normalize "60"/"60s"/"2m"/"1h"/"1d" to integer seconds; meow wants u64.
-local function secs(v)
-	if isEmpty(v) then return nil end
-	if type(v) == "number" then return math.floor(v) end
-	local n, unit = tostring(v):match("^%s*(%d+)%s*([smhd]?)%s*$")
-	if not n then return nil end
-	n = tonumber(n)
-	if unit == "m" then n = n * 60
-	elseif unit == "h" then n = n * 3600
-	elseif unit == "d" then n = n * 86400 end
-	return n
-end
+local function secs(v) return hp.secs(v) end
 
--- Comma string or UCI list -> array of trimmed strings.
+-- Comma string or UCI list -> array of trimmed non-empty strings.
 local function str_list(v)
 	if type(v) ~= "table" then
 		if isEmpty(v) then return nil end
@@ -104,44 +74,21 @@ local function str_list(v)
 			if part ~= "" then out[#out + 1] = part end
 		end
 	end
-	return out
+	return #out > 0 and out or nil
 end
 
-local function get_wan_dns()
-	local function valid_ns(ns)
-		if isEmpty(ns) or
-			ns == "0.0.0.0" or ns == "127.0.0.1" or ns == "::" or ns == "::1" or
-			ns:match("^127%.") then
-			return false
-		end
-		return true
+-- Scalar or UCI list without comma splitting (preserves regex quantifiers like {1,3}).
+local function raw_list(v)
+	if type(v) ~= "table" then
+		if isEmpty(v) then return nil end
+		v = { v }
 	end
-	local wan_dns
-	local f = {"/tmp/resolv.conf.auto", "/tmp/resolv.conf.d/resolv.conf.auto", "/tmp/resolv.conf"}
-	for _, file in ipairs(f) do
-		local resolv = hp.readfile(file)
-		if resolv then
-			for ns in resolv:gmatch("nameserver%s+([%x:%.%x]+)") do
-				if valid_ns(ns) then
-					wan_dns = ns
-					break
-				end
-			end
-		end
-		if wan_dns then break end
+	local out = {}
+	for _, item in ipairs(v) do
+		local s = tostring(item):match("^%s*(.-)%s*$")
+		if s ~= "" then out[#out + 1] = s end
 	end
-	if not wan_dns then
-		local net_dump = uci:get_all("network", "wan") or {}
-		local uci_dns = net_dump.dns
-		if type(uci_dns) ~= "table" then uci_dns = uci_dns and { uci_dns } or {} end
-		for _, ns in ipairs(uci_dns) do
-			if valid_ns(ns) then
-				wan_dns = ns
-				break
-			end
-		end
-	end
-	return wan_dns
+	return #out > 0 and out or nil
 end
 
 ---------------------------------------------------------------------------
@@ -169,14 +116,14 @@ if not contains({ "bypass_mainland_china", "proxy_mainland_china", "gfwlist", "g
 	routing_mode = "bypass_mainland_china"
 end
 
-local wan_dns = get_wan_dns()
+local wan_dns = hp.get_wan_dns(uci)
 if isEmpty(wan_dns) then
 	wan_dns = (routing_mode == "proxy_mainland_china" or routing_mode == "global")
 		and "8.8.8.8" or "223.5.5.5"
 end
 
 local dns_port = strToInt(uget(UCIINFRA, "dns_port")) or 5333
-local ipv6_support = uget(UCIMAIN, "ipv6_support") or "0"
+local ipv6_support = hp.uci_true(uget(UCIMAIN, "ipv6_support"))
 
 local main_node, main_udp_node, dedicated_udp_node, default_outbound,
       dns_server, china_dns_server,
@@ -227,8 +174,12 @@ if routing_mode ~= "custom" then
 		local cl = {}
 		for v in (d .. "\n"):gmatch("([^\r\n]*)") do
 			v = v:match("^%s*(.-)%s*$")
-			if v ~= "" and not v:match("^#") and v:match("^[A-Za-z0-9._-]+$") then
-				cl[#cl + 1] = v
+			if v ~= "" and not v:match("^#") then
+				-- Accept bare domains as well as +.domain / *.domain / .domain (aligned with init.d).
+				local dom = v:gsub("^%+%.", ""):gsub("^%*%.", ""):gsub("^%.", ""):gsub("%.+$", "")
+				if dom ~= "" and dom:match("^[A-Za-z0-9._-]+$") then
+					cl[#cl + 1] = v
+				end
 			end
 		end
 		return next(cl) ~= nil and cl or nil
@@ -257,15 +208,7 @@ local udp_timeout = (routing_mode == "custom")
 udp_timeout = secs(udp_timeout) or 60
 if udp_timeout < 1 then udp_timeout = 1 elseif udp_timeout > 86400 then udp_timeout = 86400 end
 
--- RAM hardening knobs (meow-oomfix spec U2): 0 is a legal operator value
--- here -- max_connections=0 means unlimited, tcp_idle_timeout=0 disables.
-local max_connections = strToInt(uget(UCIINFRA, "max_connections")) or 192
-if max_connections < 0 then max_connections = 192 elseif max_connections > 1024 then max_connections = 1024 end
-local tcp_idle_timeout = secs(uget(UCIINFRA, "tcp_idle_timeout")) or 1800
--- secs() on a UCI string yields nil or a non-negative integer, so only the
--- upper clamp is reachable here.
-if tcp_idle_timeout > 86400 then tcp_idle_timeout = 86400 end
-local tcp_keepalive = uget(UCIINFRA, "tcp_keepalive") ~= "0"
+local max_connections, tcp_idle_timeout, tcp_keepalive = hp.read_ram_knobs(uci, UCICONFIG)
 
 local log_level = uget(UCIMAIN, "log_level") or "warn"
 -- meow's level whitelist is {debug,info,warning,warn,error,silent}: trace
@@ -279,7 +222,7 @@ if log_level == "fatal" or log_level == "panic" then log_level = "error" end
 -- Legality precheck is shared with the subscription parser (§4.4).
 ---------------------------------------------------------------------------
 local function build_smux(node, mtype)
-	if node.multiplex ~= "1" then return nil end
+	if not hp.uci_true(node.multiplex) then return nil end
 	local proto = not isEmpty(node.multiplex_protocol) and node.multiplex_protocol or nil
 	if proto == "muxcool" and mtype ~= "vless" and mtype ~= "vmess" then
 		return nil, "mux protocol 'muxcool' is VLESS/VMess-only on meow"
@@ -363,7 +306,7 @@ local function build_proxy(node, tag)
 		p.servername = node.tls_sni
 		p.alpn = str_list(node.tls_alpn)
 		p["client-fingerprint"] = node.tls_utls
-		if node.tls_reality == "1" then
+		if hp.uci_true(node.tls_reality) then
 			return nil, "vmess over REALITY is not supported by meow"
 		end
 		apply_transport(p, node)
@@ -377,7 +320,7 @@ local function build_proxy(node, tag)
 		p["client-fingerprint"] = node.tls_utls
 		p.flow = not isEmpty(node.vless_flow) and node.vless_flow or nil
 		p.encryption = not isEmpty(node.vless_encryption) and node.vless_encryption or nil
-		if node.tls_reality == "1" then
+		if hp.uci_true(node.tls_reality) then
 			p["reality-opts"] = {
 				["public-key"] = node.tls_reality_public_key,
 				["short-id"] = node.tls_reality_short_id,
@@ -452,7 +395,8 @@ local function build_proxy(node, tag)
 		p.sni = node.tls_sni
 		p["skip-cert-verify"] = strToBool(node.tls_insecure)
 	elseif t == "snell" then
-		p.psk = not isEmpty(node.snell_psk) and node.snell_psk or node.password
+		p.psk = not isEmpty(node.snell_psk) and node.snell_psk
+			or (not isEmpty(node.psk) and node.psk or node.password)
 		local sv = not isEmpty(node.snell_version) and node.snell_version or node.version
 		-- Extra parens truncate gsub's second return (replace count); without
 		-- them it leaks into tonumber's base arg and non-decimal spellings
@@ -482,14 +426,18 @@ local function build_proxy(node, tag)
 		end
 		p.reuse = strToBool(node.snell_reuse)
 	elseif t == "socks" then
-		p.username = node.username
-		p.password = node.password
+		if not isEmpty(node.username) and not isEmpty(node.password) then
+			p.username = node.username
+			p.password = node.password
+		end
 		p.udp = true
 		p.tls = strToBool(node.tls)
 		p["skip-cert-verify"] = strToBool(node.tls_insecure)
 	elseif t == "http" then
-		p.username = node.username
-		p.password = node.password
+		if not isEmpty(node.username) and not isEmpty(node.password) then
+			p.username = node.username
+			p.password = node.password
+		end
 		p.tls = strToBool(node.tls)
 		p["skip-cert-verify"] = strToBool(node.tls_insecure)
 		p.sni = node.tls_sni
@@ -521,8 +469,29 @@ local proxies, groups, rule_providers = {}, {}, {}
 local emitted = {}
 local pseudo_targets = {}
 local expanding = {}
+local expanding_rn = {}
 local member_tag            -- forward decl: emit_node_group <-> member_tag recurse
 local emit_node_proxy       -- forward decl: used by member_tag/emit_as below
+local emit_routing_node     -- forward decl: on-demand recursive routing_node emission
+
+local function build_group_entry(gname, gtype, tags, opts)
+	local g = {
+		name = gname,
+		type = gtype,
+		proxies = tags,
+	}
+	if gtype == "url-test" then
+		local iv = secs(opts and opts.interval) or 300
+		if iv < 1 then iv = 300 end
+		local tol = strToInt(opts and opts.tolerance) or 50
+		if tol < 0 then tol = 0 end
+		g.url = not isEmpty(opts and opts.url) and opts.url or "http://www.gstatic.com/generate_204"
+		g.interval = iv
+		g.tolerance = tol
+		g.lazy = true
+	end
+	return g
+end
 
 local function emit_node_group(sec_name, sec, name_override)
 	local gname = name_override or ("cfg-" .. sec_name .. "-out")
@@ -532,8 +501,9 @@ local function emit_node_group(sec_name, sec, name_override)
 		return false
 	end
 	expanding[sec_name] = true
-	local gtype = (sec.type == "selector") and "select" or "url-test"
-	local members = sec.urltest_nodes or sec.selector_nodes
+	local is_sel = (sec.type == "selector")
+	local gtype = is_sel and "select" or "url-test"
+	local members = is_sel and (sec.selector_nodes or sec.urltest_nodes) or (sec.urltest_nodes or sec.selector_nodes)
 	if type(members) ~= "table" then members = members and { members } or {} end
 	local tags = {}
 	for _, m in ipairs(members) do
@@ -549,15 +519,9 @@ local function emit_node_group(sec_name, sec, name_override)
 		warn("group node '%s' has no usable members -- skipped.", tostring(sec_name))
 		return false
 	end
-	push(groups, {
-		name = gname,
-		type = gtype,
-		proxies = tags,
-		url = not isEmpty(sec.urltest_url) and sec.urltest_url or "http://www.gstatic.com/generate_204",
-		interval = secs(sec.urltest_interval) or 300,
-		tolerance = strToInt(sec.urltest_tolerance) or 50,
-		lazy = true,
-	})
+	push(groups, build_group_entry(gname, gtype, tags, {
+		url = sec.urltest_url, interval = sec.urltest_interval, tolerance = sec.urltest_tolerance,
+	}))
 	emitted[gname] = true
 	return true
 end
@@ -600,15 +564,7 @@ local function emit_named_group(gname, gtype, members, opts, owner)
 		if tag then push(tags, tag) end
 	end
 	if #tags == 0 then return false end
-	push(groups, {
-		name = gname,
-		type = gtype,
-		proxies = tags,
-		url = not isEmpty(opts.url) and opts.url or "http://www.gstatic.com/generate_204",
-		interval = secs(opts.interval) or 300,
-		tolerance = strToInt(opts.tolerance) or 50,
-		lazy = true,
-	})
+	push(groups, build_group_entry(gname, gtype, tags, opts))
 	emitted[gname] = true
 	return true
 end
@@ -658,7 +614,15 @@ local function resolve_outbound(name)
 	end
 	local tag = "cfg-" .. name .. "-out"
 	if sec[".type"] == UCIROUTINGNODE then
-		if sec.enabled ~= "1" or not emitted[tag] then
+		if not hp.uci_true(sec.enabled) then
+			warn("outbound target routing_node '%s' is disabled -- using DIRECT.", tostring(name))
+			return "DIRECT"
+		end
+		if not emitted[tag] and not pseudo_targets[name] then
+			emit_routing_node(name, sec)
+		end
+		if pseudo_targets[name] then return pseudo_targets[name] end
+		if not emitted[tag] then
 			warn("outbound target routing_node '%s' was not emitted -- using DIRECT.", tostring(name))
 			return "DIRECT"
 		end
@@ -761,7 +725,7 @@ local function provider_name_for(ruleset_name)
 		end
 	end
 	local sec = uci:get_all(UCICONFIG, ruleset_name)
-	if type(sec) == "table" and sec[".type"] == UCIRULESET and sec.enabled == "1" then
+	if type(sec) == "table" and sec[".type"] == UCIRULESET and hp.uci_true(sec.enabled) then
 		return ruleset_provider(sec)
 	end
 	warn("rule_set '%s' does not name an enabled ruleset section -- dropped.", tostring(ruleset_name))
@@ -784,27 +748,43 @@ local SINGBOX_RULE_FIELDS = {
 	tls_fragment_fallback_delay = "tls_fragment_fallback_delay",
 	tls_record_fragment = "tls_record_fragment",
 }
+-- Boolean sing-box fields: UCI "0" means disabled and must not warn or count as active.
+local SINGBOX_BOOL_FIELDS = {
+	source_ip_is_private = true, ip_is_private = true, invert = true,
+	rule_set_ip_cidr_match_source = true, rule_set_ip_cidr_accept_empty = true,
+	udp_connect = true, udp_disable_domain_unmapping = true,
+	tls_fragment = true, tls_record_fragment = true,
+	dns_disable_cache = true, reject_no_drop = true,
+}
+local SINGBOX_MATCH_FIELDS = {
+	"ip_version", "protocol", "source_ip_is_private", "ip_is_private",
+	"process_name", "process_path", "process_path_regex", "user", "invert",
+}
+local function field_active(cfg, k)
+	local v = cfg[k]
+	if isEmpty(v) then return false end
+	if SINGBOX_BOOL_FIELDS[k] then return hp.uci_true(v) end
+	return true
+end
 
 -- Build one condition string per field group; returns list of conditions.
 local function rule_conditions(cfg, owner)
 	local conds = {}
-	local function add(list, mk)
-		if type(list) ~= "table" then list = str_list(list) end
+	local function add(raw, mk, no_comma)
+		local list = no_comma and raw_list(raw) or str_list(raw)
 		if not list or #list == 0 then return end
 		if #list == 1 then
 			push(conds, mk(list[1]))
 		else
 			local inner = {}
 			for _, v in ipairs(list) do push(inner, "(" .. mk(v) .. ")") end
-			-- Kernel form OR,(<sub>,<sub>,...) expects one outer pair; each
-			-- sub already carries its own parentheses.
 			push(conds, "OR,(" .. table.concat(inner, ",") .. ")")
 		end
 	end
 	add(cfg.domain, function(v) return "DOMAIN," .. v end)
 	add(cfg.domain_suffix, function(v) return "DOMAIN-SUFFIX," .. v end)
 	add(cfg.domain_keyword, function(v) return "DOMAIN-KEYWORD," .. v end)
-	add(cfg.domain_regex, function(v) return "DOMAIN-REGEX," .. v end)
+	add(cfg.domain_regex, function(v) return "DOMAIN-REGEX," .. v end, true)
 	if not isEmpty(cfg.geosite) then
 		warn("%s: geosite rules need geo data files meow does not ship -- dropped.", owner)
 	end
@@ -842,7 +822,7 @@ local function translate_routing_rule(cfg)
 		return
 	end
 	for k in pairs(SINGBOX_RULE_FIELDS) do
-		if not isEmpty(cfg[k]) then
+		if field_active(cfg, k) then
 			warn("%s: sing-box-only field '%s' -- dropped.", owner, k)
 		end
 	end
@@ -859,15 +839,20 @@ local function translate_routing_rule(cfg)
 		if c:match("^RULE%-SET,") then push(rs_conds, c) else push(conds, c) end
 	end
 	if #conds == 0 and #rs_conds == 0 then
-		-- Condition fields were configured but every one was dropped (a bad
-		-- network value, a missing ruleset, ...). Emitting MATCH here would
-		-- silently swallow every later rule, so skip this rule instead.
+		-- Condition fields (including dropped sing-box match fields) were
+		-- configured, so skip instead of degrading to a catch-all MATCH.
 		for _, k in ipairs({ "domain", "domain_suffix", "domain_keyword",
 			"domain_regex", "geosite", "ip_cidr", "source_ip_cidr", "port",
 			"port_range", "source_port", "source_port_range", "network",
 			"rule_set" }) do
 			if not isEmpty(cfg[k]) then
 				warn("%s: all conditions were dropped -- rule skipped (it would degrade to a catch-all MATCH).", owner)
+				return
+			end
+		end
+		for _, k in ipairs(SINGBOX_MATCH_FIELDS) do
+			if field_active(cfg, k) then
+				warn("%s: all conditions were dropped (sing-box match field '%s') -- rule skipped (it would degrade to a catch-all MATCH).", owner, k)
 				return
 			end
 		end
@@ -909,34 +894,28 @@ local MEOW_RCODES = {
 }
 
 local function dns_url_for_outbound(url, outbound)
-	-- "#PROXY" suffix is legal on plain udp://tcp://bare forms only.
+	-- rcode:// is local synthetic response, never routed via an outbound.
+	if url:match("^rcode://") then
+		return url
+	end
 	local ob = resolve_outbound(outbound)
 	if ob == "DIRECT" then return url end
 	if ob == "REJECT" then
-		-- REJECT cannot carry DNS queries; same nil-detour as DIRECT.
 		warn("dns server '%s': outbound detour resolves to REJECT -- dropped (queries go direct).", tostring(url))
 		return url
 	end
 	if url:match("^tls://") or url:match("^https://") then
-		warn("dns server '%s': outbound detour cannot ride an encrypted URL -- # is SNI there.", tostring(url))
-		return url
+		if url:find("?", 1, true) then
+			warn("dns server '%s': pre-existing '?query' leaves no room for '?proxy=' -- used without detour.", tostring(url))
+			return url
+		end
+		return url .. "?proxy=" .. ob
 	end
 	return url:gsub("#.*$", "") .. "#" .. ob
 end
 
--- Bracket a bare IPv6 literal so the URL parser sees host[:port]; a single
--- colon means host:port and must NOT be bracketed.
-local function bracket_v6(s)
-	if type(s) ~= "string" then return s end
-	if s:match("^%[") then return s end
-	if select(2, s:gsub(":", "")) >= 2 then return "[" .. s .. "]" end
-	return s
-end
-
 local function wan_dns_url()
-	local h = wan_dns
-	h = bracket_v6(h)
-	return "udp://" .. h
+	return "udp://" .. hp.bracket_v6(wan_dns)
 end
 
 local function dns_server_url(cfg)
@@ -950,7 +929,7 @@ local function dns_server_url(cfg)
 	local host = cfg.server
 	local port = strToInt(cfg.server_port)
 	if not isEmpty(host) then
-		host = bracket_v6(host)
+		host = hp.bracket_v6(host)
 	end
 	local hostport = tostring(host or "") .. ((port and port ~= 0) and (":" .. port) or "")
 	local sni = not isEmpty(cfg.tls_sni) and ("#" .. cfg.tls_sni) or nil
@@ -962,18 +941,19 @@ local function dns_server_url(cfg)
 		return dns_url_for_outbound("tcp://" .. hostport, cfg.outbound)
 	elseif t == "tls" then
 		if isEmpty(host) then return nil, "missing server" end
-		return "tls://" .. hostport .. (sni or "")
+		return dns_url_for_outbound("tls://" .. hostport .. (sni or ""), cfg.outbound)
 	elseif t == "https" or t == "h3" then
 		if isEmpty(host) then return nil, "missing server" end
 		if t == "h3" then
 			warn("dns server '%s': h3 (DoH3) is unsupported -- degraded to https://.", tostring(cfg[".name"]))
 		end
 		local path = (type(cfg.path) == "string" and cfg.path ~= "") and cfg.path or "/dns-query"
-		return "https://" .. hostport .. path .. (sni or "")
+		if path:sub(1, 1) ~= "/" then path = "/" .. path end
+		return dns_url_for_outbound("https://" .. hostport .. path .. (sni or ""), cfg.outbound)
 	elseif t == "quic" then
 		if isEmpty(host) then return nil, "missing server" end
 		warn("dns server '%s': quic (DoQ) is unsupported -- degraded to tls://.", tostring(cfg[".name"]))
-		return "tls://" .. hostport .. (sni or "")
+		return dns_url_for_outbound("tls://" .. hostport .. (sni or ""), cfg.outbound)
 	elseif t == "local" or t == "system" or t == "system-dns" or t == "dhcp" then
 		return wan_dns_url()
 	elseif t == "rcode" and not isEmpty(cfg.rcode) then
@@ -991,7 +971,7 @@ local function dns_pool_url(name, owner)
 	if isEmpty(name) then return nil end
 	if name == "default-dns" or name == "system-dns" then return wan_dns_url() end
 	local sec = uci:get_all(UCICONFIG, name)
-	if type(sec) ~= "table" or sec[".type"] ~= UCIDNSSERVER or sec.enabled ~= "1" then
+	if type(sec) ~= "table" or sec[".type"] ~= UCIDNSSERVER or not hp.uci_true(sec.enabled) then
 		warn("%s: dns server '%s' is missing or disabled -- skipped.", owner, tostring(name))
 		return nil
 	end
@@ -1024,21 +1004,14 @@ local function plain_dns_url(v, proxy_tag)
 		if proxy_tag then u = u .. "#" .. proxy_tag end
 		return u
 	end
-	local scheme = u:match("^([a-z][a-z0-9+%.%-]*)://(.+)$")
+	local raw_scheme, rest = u:match("^([A-Za-z][A-Za-z0-9+%.%-]*)://(.+)$")
+	local scheme = raw_scheme and raw_scheme:lower() or nil
+	if scheme and raw_scheme ~= scheme then
+		u = scheme .. "://" .. rest
+	end
 	if scheme == "tls" or scheme == "https" then
-		-- Encrypted upstreams carry the proxy as ?proxy=NAME (meow >= 0.26.1,
-		-- issue #67); '#' stays reserved for the TLS SNI. The kernel cuts
-		-- the parameter section at the LAST '?' (upstream.rs rfind), so
-		-- ?proxy= must be the absolute tail -- canonical '#sni?proxy=NAME';
-		-- a '#' inside the tail lands in the proxy value -> InvalidParams.
-		-- Older kernels reject the parameter outright -- `meow -t` catches
-		-- that.
 		if proxy_tag then
 			if u:find("?", 1, true) then
-				-- A real query already occupies the '?' section: neither a
-				-- second '?' nor '&proxy=' is expressible to the kernel --
-				-- keep the URL direct (untagged) instead of emitting a
-				-- hard InvalidParams.
 				warn("dns server '%s': pre-existing '?query' leaves no room for '?proxy=' -- used without detour.", u)
 			else
 				u = u .. "?proxy=" .. proxy_tag
@@ -1046,17 +1019,12 @@ local function plain_dns_url(v, proxy_tag)
 		end
 		return u
 	end
-	-- Plain forms take no query at all: any '?' is a hard InvalidParams on
-	-- the kernel (upstream.rs), so strip '?...' tails before they can hide
-	-- inside v6 brackets or the hostname. A '#frag' survives the strip --
-	-- it is the legal detour marker on these forms.
 	if u:find("?", 1, true) then
 		warn("dns server '%s': '?...' is invalid on a plain DNS URL -- stripped.", u)
 		u = u:gsub("%?[^#]*", "")
 	end
 	if not scheme then
-		-- bracket bare IPv6 literals so the URL parser sees host[:port]
-		u = bracket_v6(u)
+		u = hp.bracket_v6(u)
 		u = "udp://" .. u
 	elseif scheme ~= "udp" and scheme ~= "tcp" then
 		warn("dns server '%s': unsupported scheme -- using wan DNS.", u)
@@ -1072,7 +1040,7 @@ end
 local config = {
 	mode = "rule",
 	["log-level"] = log_level,
-	ipv6 = (ipv6_support == "1"),
+	ipv6 = ipv6_support,
 	["mixed-port"] = mixed_port,
 	["allow-lan"] = true,
 	["bind-address"] = "*",
@@ -1185,18 +1153,29 @@ if routing_mode ~= "custom" then
 		udp_target = emit_as("main-udp-out", uci:get_all(UCICONFIG, main_udp_node) or {}, "main_udp_node")
 	end
 else
-	-- custom: routing_node sections -> cfg-<rn>-out proxies/groups.
-	uci:foreach(UCICONFIG, UCIROUTINGNODE, function(cfg)
-		if cfg.enabled ~= "1" then return end
-		local rn = cfg[".name"]
+	-- custom: emit routing_node sections on demand (recursive with cycle
+	-- guard) so forward-referenced dialer-proxy chains resolve regardless
+	-- of UCI section ordering.
+	emit_routing_node = function(rn, cfg)
 		local tag = "cfg-" .. rn .. "-out"
+		if emitted[tag] or pseudo_targets[rn] then return end
+		cfg = cfg or uci:get_all(UCICONFIG, rn)
+		if type(cfg) ~= "table" or cfg[".type"] ~= UCIROUTINGNODE or not hp.uci_true(cfg.enabled) then
+			return
+		end
+		if expanding_rn[rn] then
+			warn("cyclic routing_node outbound detour at '%s' -- dropped.", rn)
+			return
+		end
+		expanding_rn[rn] = true
 		if cfg.node == "urltest" or cfg.node == "selector" then
-			local members = cfg.urltest_nodes or cfg.selector_nodes
+			local is_sel = (cfg.node == "selector")
+			local members = is_sel and (cfg.selector_nodes or cfg.urltest_nodes) or (cfg.urltest_nodes or cfg.selector_nodes)
 			if type(members) ~= "table" then members = members and { members } or {} end
 			if not isEmpty(cfg.outbound) then
 				warn("routing_node '%s': outbound detour on a group is unsupported -- dropped.", rn)
 			end
-			if not emit_named_group(tag, (cfg.node == "selector") and "select" or "url-test",
+			if not emit_named_group(tag, is_sel and "select" or "url-test",
 				members, {
 					url = cfg.urltest_url, interval = cfg.urltest_interval,
 					tolerance = cfg.urltest_tolerance,
@@ -1205,15 +1184,18 @@ else
 				push(proxies, { name = tag, type = "direct" })
 				emitted[tag] = true
 			end
+			expanding_rn[rn] = nil
 			return
 		end
 		if isEmpty(cfg.node) then
 			warn("routing_node '%s' has no node -- skipped.", rn)
+			expanding_rn[rn] = nil
 			return
 		end
 		local sec = uci:get_all(UCICONFIG, cfg.node)
 		if type(sec) ~= "table" or sec[".type"] ~= UCINODE then
 			warn("routing_node '%s' references missing node '%s' -- skipped.", rn, tostring(cfg.node))
+			expanding_rn[rn] = nil
 			return
 		end
 		if not isEmpty(cfg.bind_interface) then
@@ -1221,11 +1203,13 @@ else
 		end
 		if sec.type == "block" then
 			pseudo_targets[rn] = "REJECT"
+			expanding_rn[rn] = nil
 			return
 		end
 		if sec.type == "direct" then
 			push(proxies, { name = tag, type = "direct" })
 			emitted[tag] = true
+			expanding_rn[rn] = nil
 			return
 		end
 		local dialer
@@ -1243,27 +1227,29 @@ else
 				push(proxies, { name = tag, type = "direct" })
 				emitted[tag] = true
 			end
+			expanding_rn[rn] = nil
 			return
 		end
 		if sec.type == "dns" then
 			warn("routing_node '%s': dns pseudo node cannot be an outbound -- falls back to direct.", rn)
 			push(proxies, { name = tag, type = "direct" })
 			emitted[tag] = true
+			expanding_rn[rn] = nil
 			return
 		end
 		if dialer and sec.type == "hysteria2" then
-			-- hysteria2 owns its QUIC socket: meow cannot thread an injected
-			-- dialer through it and degrades to a DialerProxyAdapter wrapper
-			-- that fails loudly on EVERY connection at runtime.
 			warn("routing_node '%s': dialer detour on hysteria2 node '%s' is unsupported by meow -- dropped.",
 				rn, tostring(cfg.node))
 			dialer = nil
 		end
 		if not emit_node_proxy(cfg.node, tag, dialer) then
-			-- Quarantined backing node: keep the tag resolvable as direct.
 			push(proxies, { name = tag, type = "direct" })
 			emitted[tag] = true
 		end
+		expanding_rn[rn] = nil
+	end
+	uci:foreach(UCICONFIG, UCIROUTINGNODE, function(cfg)
+		emit_routing_node(cfg[".name"], cfg)
 	end)
 end
 
@@ -1310,43 +1296,51 @@ if routing_mode ~= "custom" then
 		rule_providers["direct-domain"] = file_provider("providers/direct_list.txt")
 		push(rules, "RULE-SET,direct-domain,DIRECT")
 	end
-	if PL then
-		-- bypass_mainland_china also references this from rules (below);
-		-- other modes emit it for the dnsmasq/ipset side only (§4.7).
-		rule_providers["proxy-domain"] = file_provider("providers/proxy_list.txt")
-	end
 	if routing_mode == "bypass_mainland_china" then
-		rule_providers["china-domain"] = file_provider("providers/china_list.txt")
-		-- gfw-domain feeds nameserver-policy only (below): unlisted traffic
-		-- already reaches main-out via MATCH, so no rule references it.
+		if PL then
+			rule_providers["proxy-domain"] = file_provider("providers/proxy_list.txt")
+		end
+		local has_cn_dom = res_nonempty("china_list.txt")
+		if has_cn_dom then
+			rule_providers["china-domain"] = file_provider("providers/china_list.txt")
+		end
 		if res_nonempty("gfw_list.txt") then
 			rule_providers["gfw-domain"] = file_provider("providers/gfw_list.txt")
 		end
 		-- proxy_list domains must precede china-domain: the CN DIRECT rule
 		-- would otherwise swallow them (direct-domain stays first anyway).
 		if PL then push(rules, "RULE-SET,proxy-domain," .. main_target) end
-		push(rules, "RULE-SET,china-domain,DIRECT")
-		-- dst_ip-only flows (redirect/tproxy daddr, IP literals, sniff
-		-- misses) get their CN bypass here; no-resolve never pays a lookup.
+		if has_cn_dom then push(rules, "RULE-SET,china-domain,DIRECT") end
 		if res_nonempty("china_ip4.txt") then
 			rule_providers["china-ip4"] = file_provider("providers/china_ip4.txt", "ipcidr")
 			push(rules, "RULE-SET,china-ip4,DIRECT,no-resolve")
 		end
-		if ipv6_support == "1" and res_nonempty("china_ip6.txt") then
+		if ipv6_support and res_nonempty("china_ip6.txt") then
 			rule_providers["china-ip6"] = file_provider("providers/china_ip6.txt", "ipcidr")
 			push(rules, "RULE-SET,china-ip6,DIRECT,no-resolve")
 		end
+		if dedicated_udp_node then
+			push(rules, "NETWORK,udp," .. udp_target)
+		end
 	elseif routing_mode == "gfwlist" then
-		rule_providers["gfw-domain"] = file_provider("providers/gfw_list.txt")
-		push(rules, "RULE-SET,gfw-domain," .. main_target)
-	end
-	if dedicated_udp_node then
-		push(rules, "NETWORK,udp," .. udp_target)
+		-- Emit NETWORK,udp BEFORE gfw-domain so UDP traffic for gfw domains
+		-- reaches main-udp-out instead of being swallowed by main-out.
+		if dedicated_udp_node then
+			push(rules, "NETWORK,udp," .. udp_target)
+		end
+		if res_nonempty("gfw_list.txt") then
+			rule_providers["gfw-domain"] = file_provider("providers/gfw_list.txt")
+			push(rules, "RULE-SET,gfw-domain," .. main_target)
+		end
+	else
+		if dedicated_udp_node then
+			push(rules, "NETWORK,udp," .. udp_target)
+		end
 	end
 	push(rules, "MATCH," .. main_target)
 else
 	uci:foreach(UCICONFIG, UCIROUTINGRULE, function(cfg)
-		if cfg.enabled ~= "1" then return end
+		if not hp.uci_true(cfg.enabled) then return end
 		local lines = translate_routing_rule(cfg)
 		for _, l in ipairs(lines or {}) do push(rules, l) end
 	end)
@@ -1373,7 +1367,7 @@ config.listeners = {
 		["max-connections"] = max_connections,
 	}
 }
-if ipv6_support == "1" then
+if ipv6_support then
 	push(config.listeners, {
 		name = "hp-tproxy6",
 		type = "tproxy",
@@ -1391,7 +1385,7 @@ end
 local dns = {
 	enable = true,
 	listen = "127.0.0.1:" .. dns_port,
-	ipv6 = (ipv6_support == "1"),
+	ipv6 = ipv6_support,
 	["enhanced-mode"] = "redir-host",
 	["default-nameserver"] = { wan_dns_url() },
 	["proxy-server-nameserver"] = { wan_dns_url() },
@@ -1462,7 +1456,7 @@ if routing_mode ~= "custom" then
 	-- (the foreign resolver) to a gated fallback riding the chain.
 	local rs = plain_dns_url(bypass and china_dns_server or dns_server,
 			(not bypass) and main_detour or nil)
-		or (wan_dns_url() .. (main_detour and ("#" .. main_detour) or ""))
+		or (wan_dns_url() .. ((not bypass and main_detour) and ("#" .. main_detour) or ""))
 	dns.nameserver = { rs }
 	with_tcp_twin(dns.nameserver, rs)
 	local fb_pool
@@ -1509,36 +1503,51 @@ if routing_mode ~= "custom" then
 				end
 			end
 		end
-		set_policy("rule-set:china-domain", cd)
+		if rule_providers["china-domain"] then
+			set_policy("rule-set:china-domain", cd)
+		end
 	end
 	if next(policy) then dns["nameserver-policy"] = NSPOLICY_PLACEHOLDER end
 else
-	-- custom mode (§7.4): dns_server sections form the nameserver pool;
-	-- dns_rule sections become nameserver-policy entries.
+	-- custom mode (§7.4): global dns.nameserver uses ONLY the configured default
+	-- server (falling back to non-rcode dns_server entries when unset). Never put
+	-- rcode:// into the global nameserver race pool or its 0ms answer wins every query.
+	local default_dns_ref = uget(UCIROUTING, "default_outbound_dns")
+		or uget(UCIDNS, "default_server")
+	local default_dns_url = dns_pool_url(default_dns_ref, "default dns")
+	if default_dns_url and default_dns_url:match("^rcode://") then
+		warn("default dns '%s' is rcode:// -- cannot be global nameserver, falling back.", tostring(default_dns_ref))
+		default_dns_url = nil
+	end
 	local pool, seen = {}, {}
-	uci:foreach(UCICONFIG, UCIDNSSERVER, function(cfg)
-		if cfg.enabled ~= "1" then return end
-		local url, err = dns_server_url(cfg)
-		if not url then
-			warn("dns server '%s': %s -- skipped.", tostring(cfg[".name"]), tostring(err))
-			return
+	if default_dns_url then
+		seen[default_dns_url] = true
+		push(pool, default_dns_url)
+	else
+		uci:foreach(UCICONFIG, UCIDNSSERVER, function(cfg)
+			if not hp.uci_true(cfg.enabled) then return end
+			local url, err = dns_server_url(cfg)
+			if not url then
+				warn("dns server '%s': %s -- skipped.", tostring(cfg[".name"]), tostring(err))
+				return
+			end
+			if url:match("^rcode://") then return end
+			if not seen[url] then
+				seen[url] = true
+				push(pool, url)
+			end
+		end)
+		if #pool == 0 then
+			push(pool, wan_dns_url())
 		end
-		if not seen[url] then
-			seen[url] = true
-			push(pool, url)
-		end
-	end)
-	local default_dns_url = dns_pool_url(uget(UCIROUTING, "default_outbound_dns")
-		or uget(UCIDNS, "default_server"), "default dns")
-	if not default_dns_url then default_dns_url = wan_dns_url() end
-	if not seen[default_dns_url] then push(pool, default_dns_url) end
+	end
 	dns.nameserver = pool
 
 	uci:foreach(UCICONFIG, UCIDNSRULE, function(cfg)
-		if cfg.enabled ~= "1" then return end
+		if not hp.uci_true(cfg.enabled) then return end
 		local owner = "dns_rule " .. tostring(cfg[".name"])
 		for k in pairs(SINGBOX_RULE_FIELDS) do
-			if not isEmpty(cfg[k]) then
+			if field_active(cfg, k) then
 				warn("%s: sing-box-only field '%s' -- dropped.", owner, k)
 			end
 		end
@@ -1547,7 +1556,7 @@ else
 			"domain_strategy", "client_subnet", "rewrite_ttl", "dns_disable_cache",
 			"reject_method", "reject_no_drop", "predefined_rcode", "predefined_answer",
 			"predefined_ns", "predefined_extra", "geosite" }) do
-			if not isEmpty(cfg[k]) then
+			if field_active(cfg, k) then
 				warn("%s: field '%s' has no meow nameserver-policy equivalent -- dropped.", owner, k)
 			end
 		end
@@ -1567,12 +1576,15 @@ else
 		end
 		local keys = {}
 		for _, v in ipairs(str_list(cfg.domain) or {}) do push(keys, v) end
-		for _, v in ipairs(str_list(cfg.domain_suffix) or {}) do push(keys, "+." .. v) end
+		for _, v in ipairs(str_list(cfg.domain_suffix) or {}) do
+			local bare = v:gsub("^%.+", "")
+			if bare ~= "" then push(keys, "+." .. bare) end
+		end
 		for _, v in ipairs(str_list(cfg.domain_keyword) or {}) do
 			warn("%s: domain_keyword '%s' degrades to a plain domain key.", owner, v)
 			push(keys, v)
 		end
-		for _, v in ipairs(str_list(cfg.domain_regex) or {}) do
+		for _, v in ipairs(raw_list(cfg.domain_regex) or {}) do
 			warn("%s: domain_regex '%s' degrades to a plain domain key.", owner, v)
 			push(keys, v)
 		end
@@ -1609,77 +1621,29 @@ if next(rule_providers) then
 	config["rule-providers"] = rule_providers
 end
 
----------------------------------------------------------------------------
--- Atomic writes: tmp + rename keeps the previous good file on failure.
----------------------------------------------------------------------------
-local function atomic_write(path, content)
-	local tmp = path .. ".tmp"
-	if not hp.writefile(tmp, content) then
-		os.remove(tmp)
-		error("failed to write " .. tmp, 0)
-	end
-	local ok, err = os.rename(tmp, path)
-	if not ok then
-		os.remove(tmp)
-		error("rename " .. tmp .. " -> " .. path .. " failed: " .. tostring(err), 0)
-	end
-end
-
--- unsupported-nodes.json is shared between three writers: this file owns
--- the role="client" partition (generate_server.lua owns role="server",
--- update_subscriptions.lua appends source="subscription"). Merge like
--- generate_server.lua's flush_unsupported: prior client records are
--- rewritten from live UCI on every run, other partitions pass through.
-local function flush_unsupported()
-	local existing = {}
-	local raw = hp.readfile(UNSUPPORTED_FILE)
-	if not isEmpty(raw) then
-		local ok, j = pcall(hp.decode_json, raw)
-		if ok and type(j) == "table" then existing = j end
-	end
-	local seen, merged = {}, {}
-	for _, e in ipairs(existing) do
-		if type(e) == "table" and e.role ~= "client" then
-			local k = tostring(e.name) .. "|" .. tostring(e.type) .. "|" .. tostring(e.reason)
-			if not seen[k] then merged[#merged + 1] = e; seen[k] = true end
-		end
-	end
-	for _, e in ipairs(unsupported_nodes) do
-		local k = tostring(e.name) .. "|" .. tostring(e.type) .. "|" .. tostring(e.reason)
-		if not seen[k] then merged[#merged + 1] = e; seen[k] = true end
-	end
-	if #merged == 0 then
-		-- Nothing quarantined anywhere: remove a stale file so
-		-- `homeproxy nodes` / the API stop reporting ghosts.
-		os.remove(UNSUPPORTED_FILE)
-		return
-	end
-	atomic_write(UNSUPPORTED_FILE, hp.encode_json(merged))
-end
-
 hp.mkdir_p(hp.RUN_DIR)
-flush_unsupported()
 
 -- `dns["nameserver-policy"]` was emitted as a placeholder string: rebuild
--- the object in recorded intent order and swap it into the encoded blob
--- (luci.json has no ordered-map capability). The placeholder survives
--- clean() untouched and appears exactly once as a quoted literal.
+-- the object in recorded intent order and swap it into the encoded blob.
 local blob = hp.encode_json(config)
 if next(policy) then
 	local parts = {}
 	for _, k in ipairs(policy_order) do
-		parts[#parts + 1] = json.encode(k) .. ":" .. json.encode(policy[k])
+		parts[#parts + 1] = hp.encode_json_raw(k) .. ":" .. hp.encode_json_raw(policy[k])
 	end
 	local ordered = "{" .. table.concat(parts, ",") .. "}"
 	local n
-	-- Function form: a plain replacement string would reinterpret '%' in
-	-- values (e.g. percent-encoded URLs) as gsub captures. Zero value
-	-- assumptions is the point of the placeholder scheme.
-	blob, n = blob:gsub('"' .. NSPOLICY_PLACEHOLDER .. '"', function()
-		return ordered
+	-- Anchor to the "nameserver-policy" key so no user string field can collide.
+	blob, n = blob:gsub('("nameserver%-policy"%s*:%s*)"' .. NSPOLICY_PLACEHOLDER .. '"', function(prefix)
+		return prefix .. ordered
 	end, 1)
 	if n == 0 then
 		warn("nameserver-policy placeholder not found in emitted config")
 	end
 end
-atomic_write(MEOW_FILE, blob)
+if not hp.atomic_write(MEOW_FILE, blob) then
+	error("failed to write " .. MEOW_FILE, 0)
+end
+if not hp.flush_unsupported(UNSUPPORTED_FILE, unsupported_nodes, function(e) return e.role ~= "client" end) then
+	warn("failed to write %s", UNSUPPORTED_FILE)
+end

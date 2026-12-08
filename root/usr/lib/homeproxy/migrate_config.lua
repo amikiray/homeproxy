@@ -69,16 +69,7 @@ if uci:get_all(CFG, "infra") then
     ensure("infra", "udp_timeout", "60")
     do
         local raw = uci:get(CFG, "infra", "udp_timeout")
-        local secs
-        if type(raw) == "string" then
-            local n, unit = raw:match("^%s*(%d+)%s*([smhd]?)%s*$")
-            if n then
-                secs = tonumber(n)
-                if unit == "m" then secs = secs * 60
-                elseif unit == "h" then secs = secs * 3600
-                elseif unit == "d" then secs = secs * 86400 end
-            end
-        end
+        local secs = hp.secs(raw)
         if not secs or secs < 1 or secs > 86400 then
             logwarn("infra.udp_timeout='" .. tostring(raw) .. "' is invalid; reset to 60")
             uci:set(CFG, "infra", "udp_timeout", "60")
@@ -87,11 +78,6 @@ if uci:get_all(CFG, "infra") then
         end
     end
 
-    -- RAM-hardening knobs (meow-oomfix spec U2): feed the generator's
-    -- max-connections/tcp-idle-timeout/tcp-keepalive emission. Unlike
-    -- udp_timeout, 0 is legal for the first two: max_connections=0 means
-    -- unlimited (kernel contract) and tcp_idle_timeout=0 disables the
-    -- relay idle reaper.
     ensure("infra", "max_connections", "192")
     do
         local raw = uci:get(CFG, "infra", "max_connections")
@@ -106,21 +92,10 @@ if uci:get_all(CFG, "infra") then
             uci:set(CFG, "infra", "max_connections", tostring(n))
         end
     end
-    -- Same secs() vocabulary as infra.udp_timeout above: bare seconds or
-    -- an Ns/Nm/Nh/Nd suffix, normalized to integer seconds 0..86400.
     ensure("infra", "tcp_idle_timeout", "1800")
     do
         local raw = uci:get(CFG, "infra", "tcp_idle_timeout")
-        local secs
-        if type(raw) == "string" then
-            local n, unit = raw:match("^%s*(%d+)%s*([smhd]?)%s*$")
-            if n then
-                secs = tonumber(n)
-                if unit == "m" then secs = secs * 60
-                elseif unit == "h" then secs = secs * 3600
-                elseif unit == "d" then secs = secs * 86400 end
-            end
-        end
+        local secs = hp.secs(raw)
         if not secs or secs < 0 or secs > 86400 then
             logwarn("infra.tcp_idle_timeout='" .. tostring(raw) .. "' is invalid; reset to 1800")
             uci:set(CFG, "infra", "tcp_idle_timeout", "1800")
@@ -214,22 +189,22 @@ if uci:get_all(CFG, "config") then
     if uci:get(CFG, "config", "routing_port") == "all" then
         uci:delete(CFG, "config", "routing_port")
     end
-    -- china_dns_server must be a single server
+    -- china_dns_server must be a single server (single-pass normalization)
     local cds = uci:get(CFG, "config", "china_dns_server")
-    if type(cds) == "table" then
-        uci:set(CFG, "config", "china_dns_server", cds[1])
-    elseif type(cds) == "string" and cds:find(",") then
-        uci:set(CFG, "config", "china_dns_server", cds:match("^([^,]+)"))
-    elseif cds == "wan_114" then
-        uci:set(CFG, "config", "china_dns_server", "114.114.114.114")
+    local orig_cds = cds
+    if type(cds) == "table" then cds = cds[1] end
+    if type(cds) == "string" and cds:find(",") then cds = cds:match("^([^,]+)") end
+    if cds == "wan_114" then cds = "114.114.114.114" end
+    if cds ~= orig_cds and not isEmpty(cds) then
+        uci:set(CFG, "config", "china_dns_server", cds)
     end
 end
 
--- server defaults
+-- server global defaults (named `config homeproxy 'server'`) + listener cleanup
+if uci:get_all(CFG, "server") then
+    ensure("server", "log_level", "warn")
+end
 uci:foreach(CFG, "server", function(s)
-    if isEmpty(uci:get(CFG, s[".name"], "log_level")) then
-        uci:set(CFG, s[".name"], "log_level", "warn")
-    end
     if not isEmpty(s.sniff_override) then uci:delete(CFG, s[".name"], "sniff_override") end
     if not isEmpty(s.domain_strategy) then uci:delete(CFG, s[".name"], "domain_strategy") end
 end)
@@ -247,13 +222,14 @@ end)
 -- Rename sections in place and repoint every reference so the user's chosen
 -- main node survives the upgrade.
 do
-    local renames = {}
+    local renames, claimed = {}, {}
     uci:foreach(CFG, "node", function(s)
         local gh, lbl = s.grouphash, s.label
         if isEmpty(gh) or isEmpty(lbl) then return end
         local want = hp.md5(tostring(gh) .. "|" .. tostring(lbl))
         if not want or s[".name"] == want then return end
-        if uci:get_all(CFG, want) then return end  -- target exists; leave it
+        if uci:get_all(CFG, want) or claimed[want] then return end
+        claimed[want] = true
         renames[s[".name"]] = want
     end)
     if next(renames) ~= nil then

@@ -11,5 +11,12 @@
 # every name re-resolves.
 [ -f /var/run/homeproxy/firewall.active ] || exit 0
 HP_LIB_DIR=/usr/lib/homeproxy
-[ -f /etc/homeproxy/env.sh ] && . /etc/homeproxy/env.sh || true
-"$HP_LIB_DIR/firewall.sh" reload
+for _e in /etc/homeproxy/env.sh /data/other_vol/homeproxy/env.sh; do
+	[ -f "$_e" ] && { . "$_e"; break; }
+done
+for _fw in "$HP_LIB_DIR/firewall.sh" \
+	/data/other_vol/homeproxy/lib/firewall.sh \
+	/usr/lib/homeproxy/firewall.sh; do
+	[ -f "$_fw" ] && exec sh "$_fw" reload
+done
+exit 0

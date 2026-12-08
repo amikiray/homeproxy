@@ -15,6 +15,7 @@ udp:settimeout(nil) -- truly block in receivefrom; settimeout(0) is NON-blocking
 -- (busy EAGAIN re-loop = ~100% CPU on the router core). nil = wait forever.
 
 local EPOCH = 2208988800 -- NTP epoch offset (seconds 1900 -> 1970)
+local MIN_VALID_UNIX = 1704067200 -- 2024-01-01T00:00:00Z; reject unsynced RTC-less boot clocks
 
 -- refid: stratum>1 responders carry an IPv4 upstream reference; we have
 -- none, so self-identify with the LAN address when one was passed in.
@@ -24,9 +25,11 @@ do
 	if a then ref = string.char(a % 256, b % 256, c % 256, d % 256) end
 end
 
-local function ntp_ts()
-	local now = os.time() + EPOCH
-	local frac = math.floor((socket.gettime() % 1) * 4294967296)
+local function ntp_ts(t)
+	local sec = math.floor(t)
+	local frac = math.floor((t - sec) * 4294967296)
+	if frac >= 4294967296 then frac = 4294967295 elseif frac < 0 then frac = 0 end
+	local now = sec + EPOCH
 	local hi = math.floor(now / 65536)
 	local lo = now % 65536
 	return string.char(
@@ -38,15 +41,23 @@ end
 
 while true do
 	local pkt, ip, port = udp:receivefrom()
-	-- Only answer client-mode (3) requests that carry a full 48-byte
-	-- transmit field; anything else (server pkts, short probes) is ignored.
-	if pkt and #pkt >= 48 and pkt:byte(1) % 8 == 3 then
+	if not pkt then
+		-- Fatal socket error (not a timeout): exit so supervisor backs off and restarts
+		-- instead of spinning 100% CPU in a tight error loop.
+		if ip ~= "timeout" then os.exit(1) end
+	elseif #pkt >= 48 and pkt:byte(1) % 8 == 3 then
+		-- Only answer valid NTPv1-v4 client-mode (3) requests once the router's
+		-- own clock is synced; drop while unsynced so no client (even naive SNTP)
+		-- is ever poisoned with a 1970/firmware-build timestamp.
 		local vn = math.floor(pkt:byte(1) / 8) % 8
-		local ts = ntp_ts()
-		local rep = string.char(vn * 8 + 4, 3, pkt:byte(3), 0xEC)
-			.. "\0\0\0\0" .. "\0\0\0\32"
-			.. ref
-			.. ts .. pkt:sub(41, 48) .. ts .. ts
-		pcall(udp.sendto, udp, rep, ip, port)
+		local now = socket.gettime()
+		if vn >= 1 and vn <= 4 and now >= MIN_VALID_UNIX then
+			local ts = ntp_ts(now)
+			local rep = string.char(vn * 8 + 4, 3, pkt:byte(3), 0xEC)
+				.. "\0\0\0\0" .. "\0\0\0\32"
+				.. ref
+				.. ts .. pkt:sub(41, 48) .. ts .. ts
+			pcall(udp.sendto, udp, rep, ip, port)
+		end
 	end
 end

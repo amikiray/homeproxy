@@ -3,114 +3,77 @@
 #
 # Idempotent post-boot restorer for homeproxy on LuCI-less MiWiFi routers.
 #
-# Why this exists: '/' is squashfs (ro) and '/etc' is ramfs (volatile) -- every
-# reboot wipes /etc/init.d/*, the /etc/homeproxy symlink, and /etc/profile.d.
-# The backend (lib/scripts/web/resources), meow, and the patched init
-# scripts all live on persistent /data/other_vol; and MiWiFi mirrors
-# /etc/config + /etc/crontabs to /data/etc/ and restores them on boot, so the
-# UCI config (lan_proxy_mode, subscription, main_node, firewall include) and
-# the crontab already survive a reboot. The ONLY thing missing for auto-start
-# is recreating the volatile /etc bits and starting the services -- which is
-# exactly what this script does.
-#
-# Triggered from /data/auto_start.sh (MiWiFi's boot hook) and a low-frequency
-# cron watchdog (defense-in-depth). Safe to run repeatedly: it only (re)starts
-# the services in the same invocation that recreated the init scripts, so an
-# intentional user stop (init scripts still present) is never overridden.
+# Recreates volatile /etc bits (/etc/homeproxy symlink, /etc/init.d/* symlinks,
+# /etc/profile.d/homeproxy.sh) from persistent /data/other_vol/homeproxy and
+# starts services post-reboot without overriding intentional user stops.
 
 set -u
-# Ensure cron/auto_start (minimal env) can find core utils + flock.
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 HP=/data/other_vol/homeproxy
 INITD=/etc/init.d
 RUN=/var/run/homeproxy
 LOG=$RUN/homeproxy.log
 mkdir -p "$RUN" 2>/dev/null
-log() { echo "$(date '+%H:%M:%S') [hp-restore] $*" >>"$LOG" 2>/dev/null; }
+log() { printf '%s [hp-restore] %s\n' "$(date '+%H:%M:%S')" "$*" >>"$LOG" 2>/dev/null; }
 
-# Concurrency guard: auto_start + the cron tick can race on the same boot.
-# BusyBox builds without the flock applet must not silently disable boot
-# restore -- fall back to an atomic mkdir lock (H7).
-if command -v flock >/dev/null 2>&1 && exec 9>/var/run/hp_restore.lock 2>/dev/null; then
-	flock -n 9 2>/dev/null || { log "another restore in progress, exiting."; exit 0; }
-else
-	# flock-less fallback: atomic mkdir + pid/mtime stale-reclaim (a killed
-	# restore cannot auto-release a dir lock -- same protocol as init.d's
-	# uci-write.lock.d: a live holder pid wins, a dead pid reclaims at once,
-	# a pid-less lock falls back to a 120s mtime).
-	_lkd=/var/run/hp_restore.lock.d
-	_try=0
-	while [ "$_try" -lt 2 ]; do
-		mkdir "$_lkd" 2>/dev/null && break
-		# '0' is dirty: kill -0 0 probes our own process group and always
-		# succeeds -> a 0-pid lock would read as held forever.
-		_p=$(cat "$_lkd/pid" 2>/dev/null); case "$_p" in ''|0|*[!0-9]*) _p= ;; esac
-		_ino=$(stat -c %i "$_lkd" 2>/dev/null)
-		_mt=$(stat -c %Y "$_lkd" 2>/dev/null) || _mt=0
-		_stale=0
-		if [ -n "$_p" ]; then
-			kill -0 "$_p" 2>/dev/null && { log "another restore in progress, exiting."; exit 0; }
-			_stale=1
-		elif [ -z "$_ino" ] || [ "${_mt:-0}" -eq 0 ]; then
-			_stale=0   # stat inconclusive -> retry, do NOT reclaim (fail-closed)
-		elif [ $(($(date +%s) - _mt)) -le 120 ]; then
-			log "another restore in progress, exiting."; exit 0
-		else
-			_stale=1
-		fi
-		# Reclaim only the exact dir judged stale: a lockdir recreated by a
-		# racing holder carries a different inode.
-		[ "$_stale" = "1" ] && [ "$(stat -c %i "$_lkd" 2>/dev/null)" = "$_ino" ] \
-			&& { rm -f "$_lkd/pid" 2>/dev/null; rmdir "$_lkd" 2>/dev/null; }
-		_try=$((_try + 1))
-	done
-	[ "$_try" -ge 2 ] && { log "another restore in progress, exiting."; exit 0; }
-	echo $$ >"$_lkd/pid" 2>/dev/null
-	trap 'rm -f "$_lkd/pid" 2>/dev/null; rmdir "$_lkd" 2>/dev/null' EXIT
-	# An untrapped SIGTERM/SIGINT skips the EXIT trap in ash -- re-raise as
-	# exit so the lockdir is released. SIGKILL still stale-locks: covered by
-	# the dead-pid reclaim above.
-	trap 'exit 143' TERM; trap 'exit 130' INT
+for _hp_c in "$HP/lib/common.sh" /usr/lib/homeproxy/common.sh; do
+	[ -f "$_hp_c" ] && { . "$_hp_c"; break; }
+done
+unset _hp_c
+
+# Concurrency guard: auto_start + cron tick can race on the same boot.
+# Uses mkdir lock (zero FD leaks into started services; works without flock).
+LOCKD=/var/run/hp_restore.lock.d
+if ! hp_lock_acquire "$LOCKD" 0 120; then
+	log "another restore in progress${HP_LOCK_PEER:+ (pid $HP_LOCK_PEER)}, exiting."
+	exit 0
 fi
+trap 'hp_lock_release "$LOCKD"' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+# Merge files from a premature real directory $1 into persistent $2 without
+# overwriting existing files on $2 (POSIX/BusyBox-safe; no GNU tar -k).
+merge_missing_dir() {
+	local src="$1" dst="$2" rel d
+	( cd "$src" && find . ! -name '.' ) 2>/dev/null | while IFS= read -r rel; do
+		rel=${rel#./}
+		[ -n "$rel" ] || continue
+		if [ -d "$src/$rel" ] && [ ! -L "$src/$rel" ]; then
+			mkdir -p "$dst/$rel" || return 1
+		elif [ ! -e "$dst/$rel" ] && [ ! -L "$dst/$rel" ]; then
+			d=$(dirname "$dst/$rel")
+			mkdir -p "$d" || return 1
+			cp -a "$src/$rel" "$dst/$rel" 2>/dev/null \
+				|| cp -p "$src/$rel" "$dst/$rel" 2>/dev/null \
+				|| return 1
+		fi
+	done
+}
 
 # 1. /etc/homeproxy symlink (resources + scripts resolve through it)
 if [ -L /etc/homeproxy ]; then
-	# Re-assert the link: it may exist but point at a wrong/stale target.
 	ln -sfn "$HP" /etc/homeproxy 2>/dev/null
 elif [ -d /etc/homeproxy ] && [ -d "$HP" ]; then
-	# A REAL directory blocks the symlink: something like a premature
-	# `mkdir -p /etc/homeproxy/resources` (update_resources.sh runs before
-	# the restore on a boot race) created it, and the old `-e` check then
-	# skipped the link forever. Merge contents in WITHOUT clobbering files
-	# already on persistent storage -- `cp -a` would overwrite the
-	# authoritative copies with stale ramfs ones.
-	if (cd /etc/homeproxy && tar -cf - . 2>/dev/null) | (cd "$HP" && tar -xkf - 2>/dev/null); then
+	if merge_missing_dir /etc/homeproxy "$HP"; then
 		log "merged stale /etc/homeproxy into $HP (existing files kept)"
+		rm -rf /etc/homeproxy
+		ln -sfn "$HP" /etc/homeproxy 2>/dev/null
+		log "replaced real /etc/homeproxy dir with symlink -> $HP"
 	else
-		log "WARN: could not merge stale /etc/homeproxy contents."
+		log "WARN: failed to merge stale /etc/homeproxy into $HP; keeping dir intact."
 	fi
-	rm -rf /etc/homeproxy
-	ln -sfn "$HP" /etc/homeproxy 2>/dev/null
-	log "replaced real /etc/homeproxy dir with symlink -> $HP"
 elif [ ! -e /etc/homeproxy ]; then
 	ln -sfn "$HP" /etc/homeproxy 2>/dev/null
 	log "created /etc/homeproxy -> $HP"
 fi
 
-# 1b. Re-assert exec bits on every tick: a deploy via `cat >/tmp + mv`
-#     silently strips +x (umask 0644), and the watchdog cron's `[ -x ]`
-#     gate then no-ops with zero symptoms -- watchdog was dead 49h before
-#     anyone noticed (2026-11). Cheap self-heal; harmless if already 755.
-chmod +x "$HP"/scripts/*.sh "$HP"/lib/firewall.sh "$HP"/init.d/* 2>/dev/null
+# 1b. Re-assert exec bits only when missing (avoid needless UBIFS writes every tick).
+for _f in "$HP"/scripts/*.sh "$HP"/lib/firewall.sh "$HP"/init.d/*; do
+	[ -f "$_f" ] && [ ! -x "$_f" ] && chmod +x "$_f" 2>/dev/null
+done
 
-# 1c. ECM wedge mitigation (2026-11): ecm_sfe_common_tuple_set parks
-#     kworkers in msleep for minutes under rule churn; while wedged it can
-#     starve procd past the 30s hardware watchdog -> Non-Secure Watchdog
-#     resets every ~6h. Stop new accelerated front-ends + SFE rule
-#     programming (plain conntrack path remains) and feed the watchdog
-#     more often -- transient wedges then can't kill the box. Idempotent,
-#     no-ops when ECM/debugfs is absent. Note /etc/sysctl.* is volatile
-#     ramfs on MiWiFi, which is why this lives here instead.
+# 1c. ECM wedge mitigation (idempotent, no-ops when ECM/debugfs is absent).
 if [ -d /sys/kernel/debug/ecm ]; then
 	sysctl -w net.ecm.sfe_fse_enable=0 >/dev/null 2>&1
 	sysctl -w net.ecm.sfe_fast_xmit_enable=0 >/dev/null 2>&1
@@ -119,14 +82,17 @@ if [ -d /sys/kernel/debug/ecm ]; then
 fi
 ubus call system watchdog '{"frequency":2,"magicclose":true}' >/dev/null 2>&1
 
-# 2. init.d scripts -> persistent patched copies on /data/other_vol
-need_start=0
+# 2. init.d scripts -> persistent copies on /data/other_vol.
+#    Track homeproxy and homeproxy-web independently so recreating one
+#    does not unexpectedly start the other if the user stopped it.
+need_start_hp=0
+need_start_web=0
 for s in homeproxy homeproxy-web; do
 	if [ ! -e "$INITD/$s" ]; then
 		[ -f "$HP/init.d/$s" ] || { log "missing $HP/init.d/$s -- skip."; continue; }
 		ln -sfn "$HP/init.d/$s" "$INITD/$s" 2>/dev/null
 		[ -x "$HP/init.d/$s" ] || chmod +x "$HP/init.d/$s" 2>/dev/null
-		need_start=1
+		[ "$s" = "homeproxy" ] && need_start_hp=1 || need_start_web=1
 		log "recreated $INITD/$s"
 	fi
 done
@@ -139,47 +105,50 @@ if [ ! -e /etc/profile.d/homeproxy.sh ]; then
 	log "created /etc/profile.d/homeproxy.sh"
 fi
 
-# 4. Start services ONLY when we just recreated the init scripts (post-reboot).
-#    If the scripts already existed (normal runtime), do nothing -- respecting
-#    any intentional stop the user made via the web UI / CLI.
-if [ "$need_start" = 1 ]; then
-	# Honor the same falsy vocabulary as config_get_bool (0|off|false|no|
-	# disabled): a bare '= 0' test would restart the service even when the
-	# user wrote 'off' (W3-1b).
-	case "$(uci -q get homeproxy.config.enabled 2>/dev/null)" in
-		0|false|no|off|disabled)
-		# G5: master switch off -- restore the init scripts but leave the
-		# service down. 'homeproxy enable' + 'homeproxy start' brings it back.
-		log "homeproxy disabled (config.enabled falsy) -- init scripts restored, service NOT started."
-		;;
-		*)
-		log "starting homeproxy + homeproxy-web."
-		# 9>&-: never leak the restore-lock fd into service children -- a
-		# lingering descendant would hold the flock forever (2026-11 wedge).
-		"$INITD/homeproxy" start >/dev/null 2>&1 9>&- || {
-			rc=$?
-			# rc=2 = "nothing to run" (nil outbound / enabled=0): a defined
-			# no-op per G9, not a failure worth logging. rc=1 IS a real
-			# failure -- only rc=2 stays silent (W3-1).
-			[ "$rc" != "0" ] && [ "$rc" != "2" ] && log "homeproxy start returned $rc"
-		}
-		;;
-	esac
-	# homeproxy-web is NOT gated on config.enabled: it is the recovery channel.
-	# 9>&-: same restore-lock fd guard as the homeproxy call above.
-	"$INITD/homeproxy-web" start >/dev/null 2>&1 9>&- || log "homeproxy-web start returned $?"
+# 4. Start services post-reboot (or retry up to 3 times if an early-boot start
+#    failed before network/procd settled). Never overrides an intentional stop.
+RETRY_FILE="$RUN/hp_start.retry"
+if [ "$need_start_hp" = "0" ] && [ -f "$RETRY_FILE" ]; then
+	_rcnt=$(cat "$RETRY_FILE" 2>/dev/null)
+	case "$_rcnt" in ''|*[!0-9]*) _rcnt=0 ;; esac
+	if [ "$_rcnt" -lt 3 ] && ! proc_running "[m]eow -f $RUN/meow-"; then
+		need_start_hp=1
+		log "retrying previous failed early-boot homeproxy start (attempt $((_rcnt + 1))/3)."
+	else
+		rm -f "$RETRY_FILE" 2>/dev/null
+	fi
 fi
 
-# 5. Optional site-local post-restore hooks ($HP/boot.d/*.sh):
-#    Companion services (e.g. a chained relay instance) can drop a
-#    self-contained POSIX script here so they recover right after homeproxy
-#    instead of waiting for a separate cron tick. Missing dir -> silent skip;
-#    hook failures are logged only so a companion never blocks homeproxy
-#    recovery. 9>&- keeps the restore-lock fd out of spawned service chains.
+if [ "$need_start_hp" = "1" ]; then
+	if bool_off "$(uci -q get homeproxy.config.enabled 2>/dev/null)"; then
+		log "homeproxy disabled (config.enabled falsy) -- init script restored, service NOT started."
+		rm -f "$RETRY_FILE" 2>/dev/null
+	else
+		log "starting homeproxy."
+		_hrc=0
+		"$INITD/homeproxy" start >/dev/null 2>&1 || _hrc=$?
+		if [ "$_hrc" = "0" ] || [ "$_hrc" = "2" ]; then
+			rm -f "$RETRY_FILE" 2>/dev/null
+		else
+			log "homeproxy start returned $_hrc"
+			_rcnt=$(cat "$RETRY_FILE" 2>/dev/null)
+			case "$_rcnt" in ''|*[!0-9]*) _rcnt=0 ;; esac
+			printf '%s\n' "$((_rcnt + 1))" >"$RETRY_FILE" 2>/dev/null || true
+		fi
+	fi
+fi
+
+if [ "$need_start_web" = "1" ]; then
+	# homeproxy-web is NOT gated on config.enabled: it is the recovery channel.
+	log "starting homeproxy-web."
+	"$INITD/homeproxy-web" start >/dev/null 2>&1 || log "homeproxy-web start returned $?"
+fi
+
+# 5. Optional site-local post-restore hooks ($HP/boot.d/*.sh)
 if [ -d "$HP/boot.d" ]; then
 	for _hook in "$HP/boot.d"/*.sh; do
 		[ -f "$_hook" ] || continue
-		_hout=$(sh "$_hook" 2>&1 9>&-); _hrc=$?
+		_hout=$(sh "$_hook" 2>&1); _hrc=$?
 		[ -n "$_hout" ] && log "boot.d/${_hook##*/}: $_hout"
 		[ "$_hrc" != "0" ] && log "WARN: boot.d/${_hook##*/} returned $_hrc"
 	done

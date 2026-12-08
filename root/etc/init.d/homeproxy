@@ -10,8 +10,19 @@ START=99
 STOP=10
 
 CONF="homeproxy"
-HP_DIR="/etc/homeproxy"
-[ -f /etc/homeproxy/env.sh ] && . /etc/homeproxy/env.sh || true
+_hp_self=$(CDPATH= cd "$(dirname "${initscript:-$0}")" 2>/dev/null && pwd -P)
+for _hp_e in /etc/homeproxy/env.sh "$_hp_self/../env.sh" /data/other_vol/homeproxy/env.sh; do
+    [ -f "$_hp_e" ] && { . "$_hp_e"; break; }
+done
+for _hp_c in "${HP_LIB_DIR:-/usr/lib/homeproxy}/common.sh" \
+             "$_hp_self/../lib/common.sh" \
+             /data/other_vol/homeproxy/lib/common.sh \
+             /usr/lib/homeproxy/common.sh; do
+    [ -f "$_hp_c" ] && { . "$_hp_c"; break; }
+done
+unset _hp_self _hp_e _hp_c
+
+HP_DIR="${HP_DIR:-/etc/homeproxy}"
 HP_LUA_DIR="${HP_LIB_DIR:-/usr/lib/homeproxy}"
 export HP_LUAPATH="$HP_LUA_DIR"
 RUN_DIR="/var/run/homeproxy"
@@ -20,22 +31,7 @@ LOG_PATH="$RUN_DIR/homeproxy.log"
 PROG="${HP_MEOW_BIN:-/usr/bin/meow}"
 
 log() {
-    printf '%s\n' "$(date "+%Y-%m-%d %H:%M:%S") [DAEMON] $*" >> "$LOG_PATH"
-}
-
-# Resolve firewall.sh through a fallback chain (spec 3.2): env.sh-provided
-# HP_LUA_DIR first, then the MiWiFi persistent layout, then the standard
-# package path. A broken /etc/homeproxy symlink leaves HP_LUA_DIR at the
-# /usr/lib default, which does not exist on MiWiFi -- without the fallback
-# the whole teardown would be skipped (G2).
-resolve_fw() {
-    local f
-    for f in "$HP_LUA_DIR/firewall.sh" \
-             /data/other_vol/homeproxy/lib/firewall.sh \
-             /usr/lib/homeproxy/firewall.sh; do
-        [ -f "$f" ] && { printf '%s\n' "$f"; return 0; }
-    done
-    return 1
+    printf '%s\n' "$(date "+%Y-%m-%d %H:%M:%S") [DAEMON] $*" >> "$LOG_PATH" 2>/dev/null
 }
 
 # Run firewall.sh with its output captured into a variable first, then
@@ -71,74 +67,6 @@ teardown_takeover() {
     rm -f "$RUN_DIR/firewall.active"
     run_fw stop
     drop_dnsmasq_confs
-}
-
-# Materialize a behavior:domain provider file: bare domains get the "+."
-# suffix form; prefixed (+. / *. / .) and other lines pass through,
-# blanks/comments drop. Atomic tmp+mv; a failed transform falls back to a
-# verbatim copy rather than losing the provider.
-domain_list_to_provider() {    # $1 = resources file, $2 = providers file
-    local tmp="$2.tmp.$$"
-    if awk '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"");sub(/\.+$/,"")}
-            !NF || /^#/ {next}
-            /^[A-Za-z0-9_][A-Za-z0-9._-]*$/ {print "+."$0; next}
-            {print}' "$1" > "$tmp" 2>/dev/null && mv -f "$tmp" "$2" 2>/dev/null; then
-        return 0
-    fi
-    rm -f "$tmp"
-    log "Warning: domain transform failed for ${2##*/} -- installing verbatim copy."
-    cp -f "$1" "$2" 2>/dev/null
-}
-
-# File-type rule-providers (spec 4.7) resolve their `path` relative to the
-# meow home dir (-d $RUN_DIR), so the generated config references
-# providers/<list>.txt. The canonical lists live in $HP_DIR/resources; the
-# generator does NOT copy them -- sync the ones the current routing_mode can
-# reference into providers/ and drop stale copies this function installed.
-# Domain lists materialize in suffix form; ipcidr lists copy verbatim.
-sync_rule_files() {
-    local prov_dir="$RUN_DIR/providers" f want=""
-    mkdir -p "$prov_dir" || return 0
-    # china-domain/gfw-domain and the CN ipcidr lists may be referenced in
-    # any routing_mode (rules and nameserver-policy); direct/proxy-domain
-    # exist only while the user ships those lists; direct-ip/proxy-ip are
-    # custom-mode only.
-    want="china_list.txt gfw_list.txt china_ip4.txt china_ip6.txt"
-    for f in direct_list.txt proxy_list.txt; do
-        [ -s "$HP_DIR/resources/$f" ] && want="$want $f"
-    done
-    if [ "$1" = "custom" ]; then
-        for f in direct_ip.txt proxy_ip.txt; do
-            [ -s "$HP_DIR/resources/$f" ] && want="$want $f"
-        done
-    fi
-    for f in $want; do
-        if [ -f "$HP_DIR/resources/$f" ]; then
-            case "$f" in
-                china_list.txt|gfw_list.txt|direct_list.txt|proxy_list.txt)
-                    domain_list_to_provider "$HP_DIR/resources/$f" "$prov_dir/$f" ;;
-                *)
-                    cp -f "$HP_DIR/resources/$f" "$prov_dir/$f" 2>/dev/null ;;
-            esac
-        else
-            # A provider whose payload vanished is warn-skipped by meow and
-            # its RULE-SET references drop with it; drop the stale copy.
-            rm -f "$prov_dir/$f"
-            log "Warning: resource $f missing -- rule-providers referencing it will fail."
-        fi
-    done
-    # Prune stale copies of the known resource names (e.g. after a custom ->
-    # bypass mode switch shrank the want set). Unknown files in providers/
-    # (generator/user-placed) are left alone. The .tmp.* sweep only covers
-    # leftovers of the known names.
-    for f in china_list.txt gfw_list.txt china_ip4.txt china_ip6.txt \
-             direct_list.txt proxy_list.txt direct_ip.txt proxy_ip.txt; do
-        rm -f "$prov_dir/$f".tmp.*
-        case " $want " in
-            *" $f "*) ;;
-            *) rm -f "$prov_dir/$f" ;;
-        esac
-    done
 }
 
 # One-shot cleanup of the removed TUN arm (spec 3.5/6.6). migrate_config
@@ -192,47 +120,13 @@ start_service() {
     # RUN_DIR must exist before anything can write the log file.
     mkdir -p "$RUN_DIR"
 
-    # Migration must run BEFORE config_load: config_get reads a snapshot
-    # captured by config_load, so migrating afterwards would leave this run
-    # using pre-migration values (e.g. a legacy proxy_mode or tun_* option
-    # the migrator just rewrote) while the generators see the migrated ones.
-    # The migrator commits UCI and staged deltas are global — it must hold
-    # the shared writer lock or a restart would flush a concurrent writer's
-    # half-staged changes. Same lockdir + 120s stale-reclaim as the Lua side.
-    _mig_lk="$RUN_DIR/uci-write.lock.d"; _mig_i=0; _mig_held=0
-    mkdir -p "$RUN_DIR" 2>/dev/null
-    while [ "$_mig_i" -lt 15 ]; do
-        mkdir "$_mig_lk" 2>/dev/null && { echo $$ >"$_mig_lk/pid" 2>/dev/null; _mig_held=1; break; }
-        # pid-liveness first: a live holder can legitimately hold past 120s
-        # (subscription runs hold across multi-URL fetches). A dead pid is
-        # reclaimed at once; a pid-less lock falls back to the mtime rule.
-        _p=$(cat "$_mig_lk/pid" 2>/dev/null)
-        # '0' is dirty: kill -0 0 probes our own process group, always true.
-        case "$_p" in ''|0|*[!0-9]*) _p= ;; esac
-        if [ -n "$_p" ]; then
-            # Reclaim only the exact dir judged stale -- a recreated lockdir
-            # carries a different inode.
-            if ! kill -0 "$_p" 2>/dev/null; then
-                _ino=$(stat -c %i "$_mig_lk" 2>/dev/null)
-                [ -n "$_ino" ] && [ "$(stat -c %i "$_mig_lk" 2>/dev/null)" = "$_ino" ] \
-                    && { rm -f "$_mig_lk/pid"; rmdir "$_mig_lk" 2>/dev/null; }
-            fi
-        else
-            _mt=$(stat -c %Y "$_mig_lk" 2>/dev/null) || _mt=0
-            if [ "${_mt:-0}" -gt 0 ] && [ $(($(date +%s) - _mt)) -gt 120 ]; then
-                _ino=$(stat -c %i "$_mig_lk" 2>/dev/null)
-                [ -n "$_ino" ] && [ "$(stat -c %i "$_mig_lk" 2>/dev/null)" = "$_ino" ] \
-                    && rmdir "$_mig_lk" 2>/dev/null
-            fi
-        fi
-        _mig_i=$((_mig_i + 1))
-        sleep 1
-    done
-    if [ "$_mig_held" = 1 ]; then
+    # Migration must run BEFORE config_load under the shared writer lock.
+    local _mig_lk="$RUN_DIR/uci-write.lock.d"
+    if hp_lock_acquire "$_mig_lk" 15 120; then
         if ! lua "$HP_LUA_DIR/migrate_config.lua" 2>>"$LOG_PATH"; then
             log "Warning: config migration failed (continuing with current config)."
         fi
-        rm -f "$_mig_lk/pid"; rmdir "$_mig_lk" 2>/dev/null
+        hp_lock_release "$_mig_lk"
     else
         # Never migrate unlocked: its commit would flush a live writer's
         # half-staged delta. Idempotent -- the next start retries.
@@ -316,9 +210,12 @@ start_service() {
         sync_rule_files "$routing_mode"
 
         # Keep the last-known-good yaml: on final validation failure the
-        # previous file is restored (spec 8.1: abort keeps the old yaml).
+        # previous file is restored (stop_service preserves .hp-prev across
+        # restart/reload so rollback still works after stop+start).
         if [ -e "$RUN_DIR/meow-c.yaml" ]; then
             cp -f "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-c.yaml.hp-prev" 2>/dev/null && cprev=1
+        elif [ -e "$RUN_DIR/meow-c.yaml.hp-prev" ]; then
+            cprev=1
         fi
         lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH"
         if [ ! -e "$RUN_DIR/meow-c.yaml" ]; then
@@ -351,6 +248,8 @@ start_service() {
         local sprev=""
         if [ -e "$RUN_DIR/meow-s.yaml" ]; then
             cp -f "$RUN_DIR/meow-s.yaml" "$RUN_DIR/meow-s.yaml.hp-prev" 2>/dev/null && sprev=1
+        elif [ -e "$RUN_DIR/meow-s.yaml.hp-prev" ]; then
+            sprev=1
         fi
         lua "$HP_LUA_DIR/generate_server.lua" 2>>"$LOG_PATH"
         local src=$?
@@ -393,58 +292,55 @@ start_service() {
     fi
 
     # All configs validated -- now safe to mutate routing/firewall state.
+    local cron_changed=0
     if [ "$outbound_node" != "nil" ]; then
         # auto subscription update
-        local auto_update auto_update_time
+        local auto_update auto_update_time want_cron
         config_get_bool auto_update "subscription" "auto_update" "0"
         if [ "$auto_update" = "1" ]; then
             config_get auto_update_time "subscription" "auto_update_time" "2"
-            # Validate: must be a single integer 0-23 (H12: prevent command
-            # injection via UCI value written into crontab).
             case "$auto_update_time" in
                 ''|*[!0-9]*) auto_update_time="2" ;;
                 *)
                     [ "$auto_update_time" -ge 0 ] 2>/dev/null && [ "$auto_update_time" -le 23 ] 2>/dev/null || auto_update_time="2" ;;
             esac
+            want_cron="0 $auto_update_time * * * $HP_DIR/scripts/update_crond.sh #${CONF}_autosetup"
+            if ! grep -qxF "$want_cron" /etc/crontabs/root 2>/dev/null; then
+                sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>/dev/null
+                printf '%s\n' "$want_cron" >> "/etc/crontabs/root"
+                cron_changed=1
+            fi
+        elif grep -q "#${CONF}_autosetup" /etc/crontabs/root 2>/dev/null; then
             sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>/dev/null
-            echo "0 $auto_update_time * * * $HP_DIR/scripts/update_crond.sh #${CONF}_autosetup" >> "/etc/crontabs/root"
-            /etc/init.d/cron restart >/dev/null 2>&1
+            cron_changed=1
         fi
-
-        # Policy routing for the UDP-TPROXY arm (spec 6.2) is installed by
-        # firewall.sh -- the single owner -- right before its marking rules.
-        # Do NOT add it here: stop_fw already drains any leftovers, and the
-        # stop_service drain below stays as the belt-and-suspenders sweep.
+    elif grep -q "#${CONF}_autosetup" /etc/crontabs/root 2>/dev/null; then
+        sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>/dev/null
+        cron_changed=1
     fi
 
     # Watchdog cron line (spec 2.2): guaranteed present on every start that
-    # gets this far -- the script self-gates at runtime (enabled flag,
-    # meow-c expectation, takeover stakes), and the inline [ -x ] guard
-    # keeps early-boot ticks silent while /etc/homeproxy is not yet
-    # re-linked by boot_restore. stop_service removes the line again.
+    # gets this far. stop_service removes the line again.
     if ! grep -q "#${CONF}_watchdog" /etc/crontabs/root 2>/dev/null; then
         echo "* * * * * [ -x $HP_DIR/scripts/watchdog.sh ] && $HP_DIR/scripts/watchdog.sh #${CONF}_watchdog" >> "/etc/crontabs/root"
-        /etc/init.d/cron restart >/dev/null 2>&1
+        cron_changed=1
     fi
+    [ "$cron_changed" = "1" ] && /etc/init.d/cron restart >/dev/null 2>&1
 
     # firewall (iptables+ipset). The flag gates the fw3 include: it must be
     # set whenever start succeeded -- even with lan_proxy_mode=disabled, the
     # server filter accepts it installs must survive a firewall reload.
     if run_fw start; then
-        : > "$RUN_DIR/firewall.active"
+        touch "$RUN_DIR/firewall.active" 2>/dev/null
     else
-        log "Error: firewall.sh failed; firewall rules not applied."
+        log "Error: firewall.sh failed; cleaning up partial rules."
+        run_fw stop
     fi
 
     if [ "$outbound_node" != "nil" ]; then
-        # meow (client). Old procd cannot point stdout/stderr at a file, so
-        # the command runs under `sh -c` with a redirection into meow-c.log;
-        # `exec` keeps meow the tracked process and preserves the argv
-        # pattern the process probes match ("meow -f /var/run/homeproxy/meow-").
-        [ -e "$RUN_DIR/meow-c.log" ] && : > "$RUN_DIR/meow-c.log"
+        [ -e "$RUN_DIR/meow-c.log" ] && { true > "$RUN_DIR/meow-c.log" 2>/dev/null || true; }
         procd_open_instance "meow-c"
         procd_set_param command /bin/sh -c "exec $PROG -f $RUN_DIR/meow-c.yaml -d $RUN_DIR --no-external-plugins >>$RUN_DIR/meow-c.log 2>&1"
-        [ -n "${HP_MATERIALIZE_ALL_NODES:-}" ] && procd_set_param env "HP_MATERIALIZE_ALL_NODES=$HP_MATERIALIZE_ALL_NODES"
         procd_set_param limits core="unlimited" nofile="1000000 1000000"
         procd_set_param respawn ${respawn_threshold:-3600} ${respawn_timeout:-5} ${respawn_retry:-5}
         procd_set_param term_timeout 15
@@ -452,11 +348,9 @@ start_service() {
     fi
 
     if [ "$server_enabled" = "1" ]; then
-        # meow (server) -- same sh -c redirection rationale as the client.
-        [ -e "$RUN_DIR/meow-s.log" ] && : > "$RUN_DIR/meow-s.log"
+        [ -e "$RUN_DIR/meow-s.log" ] && { true > "$RUN_DIR/meow-s.log" 2>/dev/null || true; }
         procd_open_instance "meow-s"
         procd_set_param command /bin/sh -c "exec $PROG -f $RUN_DIR/meow-s.yaml -d $RUN_DIR --no-external-plugins >>$RUN_DIR/meow-s.log 2>&1"
-        [ -n "${HP_MATERIALIZE_ALL_NODES:-}" ] && procd_set_param env "HP_MATERIALIZE_ALL_NODES=$HP_MATERIALIZE_ALL_NODES"
         procd_set_param limits core="unlimited" nofile="1000000 1000000"
         procd_set_param respawn ${respawn_threshold:-3600} ${respawn_timeout:-5} ${respawn_retry:-5}
         procd_set_param term_timeout 15
@@ -531,7 +425,7 @@ start_service() {
         "gfwlist")
             if [ -s "$HP_DIR/resources/gfw_list.txt" ]; then
                 awk -v dp="$hp_dns_port" -v st="$gfw_sets" \
-                    '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp; if (length(st)) print "ipset=/"$0"/"st}' \
+                    '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"");sub(/\.+$/,"");sub(/^(\+\.|\*\.|\.)/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp; if (length(st)) print "ipset=/"$0"/"st}' \
                     "$HP_DIR/resources/gfw_list.txt" > /tmp/dnsmasq.d/homeproxy_gfw.conf
             else
                 log "Warning: gfw_list.txt missing -- gfwlist mode will not split traffic."
@@ -540,7 +434,7 @@ start_service() {
         "proxy_mainland_china")
             if [ -s "$HP_DIR/resources/china_list.txt" ]; then
                 awk -v dp="$hp_dns_port" \
-                    '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp}' \
+                    '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"");sub(/\.+$/,"");sub(/^(\+\.|\*\.|\.)/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp}' \
                     "$HP_DIR/resources/china_list.txt" > /tmp/dnsmasq.d/homeproxy_china_list.conf
             else
                 log "Warning: china_list.txt missing -- proxy_mainland_china DNS not split."
@@ -550,7 +444,7 @@ start_service() {
         # proxy_list.txt: always-proxy domains -> meow DNS + wan_proxy ipset.
         if [ "$routing_mode" != "custom" ] && [ -s "$HP_DIR/resources/proxy_list.txt" ]; then
             awk -v dp="$hp_dns_port" -v st="$wan_sets" \
-                '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp; if (length(st)) print "ipset=/"$0"/"st}' \
+                '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"");sub(/\.+$/,"");sub(/^(\+\.|\*\.|\.)/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "server=/"$0"/127.0.0.1#"dp; if (length(st)) print "ipset=/"$0"/"st}' \
                 "$HP_DIR/resources/proxy_list.txt" > /tmp/dnsmasq.d/homeproxy_proxy_list.conf
         fi
         # direct_list.txt: always-direct domains -> add to wan_direct ipset so the
@@ -558,7 +452,7 @@ start_service() {
         # server= redirect: let them resolve normally and force-direct by ipset.
         if [ "$routing_mode" != "custom" ] && [ -n "$wand_sets" ] && [ -s "$HP_DIR/resources/direct_list.txt" ]; then
             awk -v st="$wand_sets" \
-                '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "ipset=/"$0"/"st}' \
+                '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"");sub(/\.+$/,"");sub(/^(\+\.|\*\.|\.)/,"")} !NF||/^#/||$0!~/^[A-Za-z0-9._-]+$/ {next} {print "ipset=/"$0"/"st}' \
                 "$HP_DIR/resources/direct_list.txt" > /tmp/dnsmasq.d/homeproxy_direct_list.conf
         fi
         /etc/init.d/dnsmasq restart >/dev/null 2>&1
@@ -572,16 +466,17 @@ start_service() {
 }
 
 stop_service() {
-    # Only remove the cron entries if they actually exist (avoid unnecessary
-    # cron restart).
+    # Coalesce cron edits into a single restart.
+    local cron_changed=0
     if grep -q "#${CONF}_autosetup" /etc/crontabs/root 2>/dev/null; then
         sed -i "/#${CONF}_autosetup/d" "/etc/crontabs/root" 2>/dev/null
-        /etc/init.d/cron restart >/dev/null 2>&1
+        cron_changed=1
     fi
     if grep -q "#${CONF}_watchdog" /etc/crontabs/root 2>/dev/null; then
         sed -i "/#${CONF}_watchdog/d" "/etc/crontabs/root" 2>/dev/null
-        /etc/init.d/cron restart >/dev/null 2>&1
+        cron_changed=1
     fi
+    [ "$cron_changed" = "1" ] && /etc/init.d/cron restart >/dev/null 2>&1
 
     mkdir -p "$RUN_DIR"
     # Teardown order is contractual (spec 3.3): the flag gates the fw3
@@ -623,8 +518,13 @@ stop_service() {
     # subscribe run -- so a stop/restart deleting it would evaporate the
     # subscription partition until the next subscribe. The writers remove
     # the file themselves once every partition is empty.
-    rm -f "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-c.yaml.hp-prev" \
-          "$RUN_DIR/meow-s.yaml" "$RUN_DIR/meow-s.yaml.hp-prev"
+    # Move active yamls to .hp-prev instead of deleting them outright: active
+    # artifacts are removed per spec 6.6.6, while restart/reload keeps the
+    # last-known-good snapshot so start_service can roll back if generation or
+    # `meow -t` fails.
+    [ -f "$RUN_DIR/meow-c.yaml" ] && mv -f "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-c.yaml.hp-prev" 2>/dev/null
+    [ -f "$RUN_DIR/meow-s.yaml" ] && mv -f "$RUN_DIR/meow-s.yaml" "$RUN_DIR/meow-s.yaml.hp-prev" 2>/dev/null
+    rm -f "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-s.yaml"
 
     # spec 3.5/6.6.4: one-shot removal of the pre-meow TUN device + its rules.
     cleanup_legacy_tun

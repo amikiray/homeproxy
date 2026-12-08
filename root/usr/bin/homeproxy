@@ -33,52 +33,50 @@
 set -u
 
 CONF=homeproxy
-INIT=/etc/init.d/$CONF
-[ -f /etc/homeproxy/env.sh ] && . /etc/homeproxy/env.sh || true
+_hp_self=$(CDPATH= cd "$(dirname "$0")" 2>/dev/null && pwd -P)
+for _hp_e in /etc/homeproxy/env.sh "$_hp_self/../env.sh" /data/other_vol/homeproxy/env.sh; do
+    [ -f "$_hp_e" ] && { . "$_hp_e"; break; }
+done
+for _hp_c in "${HP_LIB_DIR:-/usr/lib/homeproxy}/common.sh" \
+             "$_hp_self/../lib/common.sh" \
+             /data/other_vol/homeproxy/lib/common.sh \
+             /usr/lib/homeproxy/common.sh; do
+    [ -f "$_hp_c" ] && { . "$_hp_c"; break; }
+done
+unset _hp_self _hp_e _hp_c
+
+INIT=$(resolve_init "/etc/init.d/$CONF:/data/other_vol/homeproxy/init.d/$CONF") || INIT="/etc/init.d/$CONF"
 LUA_DIR="${HP_LIB_DIR:-/usr/lib/homeproxy}"
 export HP_LUAPATH="$LUA_DIR"
-HP_DIR=/etc/homeproxy
+HP_DIR="${HP_DIR:-/etc/homeproxy}"
 RUN_DIR=/var/run/homeproxy
 LOG_PATH=$RUN_DIR/$CONF.log
 
-# Shared UCI writer lock — the same lockdir/protocol as cgi-bin/api,
-# init.d, update_subscriptions.lua, add_nodes.lua and update_crond.sh.
-# Staged deltas are global per-package: an unlocked CLI write could be
-# flushed by another holder's commit (or wiped by its revert). Stale
-# detection is pid-liveness first (long subscription holds are legitimate);
-# a pid-less lock falls back to the >120s mtime rule.
 HP_LOCK_HELD=0
 LK_DIR="$RUN_DIR/uci-write.lock.d"
 uci_lock_acquire() {
     [ "$HP_LOCK_HELD" = "1" ] && return 0
-    mkdir -p "$RUN_DIR" 2>/dev/null
-    local i=0 p mt
-    while ! mkdir "$LK_DIR" 2>/dev/null; do
-        p=$(cat "$LK_DIR/pid" 2>/dev/null)
-        case "$p" in ''|*[!0-9]*) p= ;; esac
-        if [ -n "$p" ]; then
-            kill -0 "$p" 2>/dev/null || { rm -f "$LK_DIR/pid"; rmdir "$LK_DIR" 2>/dev/null; }
-        else
-            mt=$(stat -c %Y "$LK_DIR" 2>/dev/null) || mt=0
-            [ "${mt:-0}" -gt 0 ] && [ $(($(date +%s) - mt)) -gt 120 ] && rmdir "$LK_DIR" 2>/dev/null
-        fi
-        i=$((i + 1)); [ "$i" -ge 15 ] && return 1
-        sleep 1
-    done
-    echo $$ >"$LK_DIR/pid" 2>/dev/null
+    hp_lock_acquire "$LK_DIR" 15 120 || return 1
     HP_LOCK_HELD=1
     return 0
 }
 uci_lock_release() {
     [ "$HP_LOCK_HELD" = "1" ] || return 0
     HP_LOCK_HELD=0
-    rm -f "$LK_DIR/pid"; rmdir "$LK_DIR" 2>/dev/null
+    hp_lock_release "$LK_DIR"
 }
+cli_cleanup() {
+    if [ "$HP_LOCK_HELD" = "1" ]; then
+        uci -q revert "$CONF" 2>/dev/null
+        uci_lock_release
+    fi
+}
+trap 'cli_cleanup' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
 die() {
-    # Held-lock death must not leak our half-staged delta into the next
-    # writer's commit — revert ours, then release.
-    [ "$HP_LOCK_HELD" = "1" ] && uci -q revert "$CONF" 2>/dev/null
-    uci_lock_release
+    cli_cleanup
     echo "homeproxy: $*" >&2; exit 1
 }
 uci_set() {
@@ -91,29 +89,11 @@ uci_set() {
 }
 uci_get() { uci -q get "$CONF.$1" 2>/dev/null; }
 
-# uci truth-table (same vocabulary as init.d's config_get_bool / install.sh
-# bool_on): only {1,yes,on,true,enabled} are true; every other spelling --
-# including garbage values -- is false.
-bool_on() {
-    case "$1" in
-        1|yes|on|true|enabled) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
-# Process probe: prefer pgrep -f; busybox builds may ship without it, so fall
-# back to `ps w | grep` (bracket patterns keep grep from matching its own
-# command line in the ps output). Same convention as install.sh/watchdog.sh.
-proc_running() {
-    if command -v pgrep >/dev/null 2>&1; then
-        pgrep -f "$1" >/dev/null 2>&1
-    else
-        ps w 2>/dev/null | grep -q "$1"
-    fi
-}
-
-# Section type check: node_exists <name> -> 0 iff homeproxy.<name> is a node.
+# Section type check: node_exists <name> -> 0 iff homeproxy.<name> is a named node.
 node_exists() {
+    case "${1:-}" in
+        ''|*[!A-Za-z0-9_]*) return 1 ;;
+    esac
     [ "$(uci -q show "$CONF.$1" 2>/dev/null | awk -F= 'NR==1{print $2}')" = "node" ]
 }
 
@@ -151,75 +131,6 @@ quarantine_names() {
 }
 # node_quarantined <section> -> 0 iff the node is recorded as quarantined.
 node_quarantined() { quarantine_names | grep -qxF "$1"; }
-
-# Materialize a behavior:domain provider file: bare domains get the "+."
-# suffix form; prefixed (+. / *. / .) and other lines pass through,
-# blanks/comments drop. Atomic tmp+mv; a failed transform falls back to a
-# verbatim copy rather than losing the provider.
-domain_list_to_provider() {    # $1 = resources file, $2 = providers file
-    local tmp="$2.tmp.$$"
-    if awk '{sub(/^[ \t\r]+/,"");sub(/[ \t\r]+$/,"");sub(/\.+$/,"")}
-            !NF || /^#/ {next}
-            /^[A-Za-z0-9_][A-Za-z0-9._-]*$/ {print "+."$0; next}
-            {print}' "$1" > "$tmp" 2>/dev/null && mv -f "$tmp" "$2" 2>/dev/null; then
-        return 0
-    fi
-    rm -f "$tmp"
-    echo "homeproxy: warning: domain transform failed for ${2##*/} -- installing verbatim copy." >&2
-    cp -f "$1" "$2" 2>/dev/null
-}
-
-# File-type rule-providers resolve `path` relative to the meow home dir
-# (-d $RUN_DIR), so generated configs reference providers/<list>.txt while
-# the canonical lists live in $HP_DIR/resources; sync the ones the current
-# routing_mode can reference into providers/ and prune stale copies.
-# SEMANTIC SOURCE = init.d sync_rule_files (contract C-B2-3): this is a
-# faithful port -- keep the want/copy/transform/prune rules item-for-item identical.
-# Domain lists materialize in suffix form; ipcidr lists copy verbatim.
-sync_providers() {
-    local prov_dir="$RUN_DIR/providers" f want=""
-    mkdir -p "$prov_dir" || return 0
-    # china-domain/gfw-domain and the CN ipcidr lists may be referenced in
-    # any routing_mode (rules and nameserver-policy); direct/proxy-domain
-    # exist only while the user ships those lists; direct-ip/proxy-ip are
-    # custom-mode only.
-    want="china_list.txt gfw_list.txt china_ip4.txt china_ip6.txt"
-    for f in direct_list.txt proxy_list.txt; do
-        [ -s "$HP_DIR/resources/$f" ] && want="$want $f"
-    done
-    if [ "$1" = "custom" ]; then
-        for f in direct_ip.txt proxy_ip.txt; do
-            [ -s "$HP_DIR/resources/$f" ] && want="$want $f"
-        done
-    fi
-    for f in $want; do
-        if [ -f "$HP_DIR/resources/$f" ]; then
-            case "$f" in
-                china_list.txt|gfw_list.txt|direct_list.txt|proxy_list.txt)
-                    domain_list_to_provider "$HP_DIR/resources/$f" "$prov_dir/$f" ;;
-                *)
-                    cp -f "$HP_DIR/resources/$f" "$prov_dir/$f" 2>/dev/null ;;
-            esac
-        else
-            # A provider whose payload vanished is warn-skipped by meow and
-            # its RULE-SET references drop with it; drop the stale copy.
-            rm -f "$prov_dir/$f"
-            echo "homeproxy: warning: resource $f missing -- rule-providers referencing it will fail." >&2
-        fi
-    done
-    # Prune stale copies of the known resource names (e.g. after a custom ->
-    # bypass mode switch shrank the want set). Unknown files in providers/
-    # (generator/user-placed) are left alone. The .tmp.* sweep only covers
-    # leftovers of the known names.
-    for f in china_list.txt gfw_list.txt china_ip4.txt china_ip6.txt \
-             direct_list.txt proxy_list.txt direct_ip.txt proxy_ip.txt; do
-        rm -f "$prov_dir/$f".tmp.*
-        case " $want " in
-            *" $f "*) ;;
-            *) rm -f "$prov_dir/$f" ;;
-        esac
-    done
-}
 
 # C-B2-2 same-generation rollback for `generate`: the meow-c.yaml and
 # meow-s.yaml written by one run are a single generation, so ANY failure
@@ -332,10 +243,16 @@ cmd_add() {
     uci set "$CONF.$name.port=$port" || die "uci set port failed"
     for kv in "$@"; do
         case "$kv" in
-            # Reserved keys would override the validated fields above.
-            label=*|type=*|address=*|port=*)
-                die "add: '$kv' duplicates a positional argument" ;;
-            [a-zA-Z0-9_]*=*) uci set "$CONF.$name.$kv" || die "uci set failed: $kv" ;;
+            *=*)
+                _k=${kv%%=*}
+                case "$_k" in
+                    label|type|address|port)
+                        die "add: '$kv' duplicates a positional argument" ;;
+                    ''|*[!A-Za-z0-9_]*)
+                        echo "homeproxy: ignoring bad key=val '$kv'" >&2 ;;
+                    *)
+                        uci set "$CONF.$name.$kv" || die "uci set failed: $kv" ;;
+                esac ;;
             *) echo "homeproxy: ignoring bad key=val '$kv'" >&2 ;;
         esac
     done
@@ -420,7 +337,7 @@ enable)
 disable)
     "$INIT" disable 2>/dev/null
     uci_set "config.enabled" "0" || die "uci set failed"
-    "$INIT" stop >/dev/null 2>&1        # stop the bleeding now; rc.d alone is inert on MiWiFi
+    "$INIT" stop >/dev/null 2>&1 || echo "homeproxy: warning: '$INIT stop' failed" >&2
     echo "Disabled $CONF (boot_restore will not restart it)." ;;
 firewall-stop)
     # Withdraw the takeover without touching the procd instance or UCI: if meow
@@ -434,21 +351,15 @@ firewall-stop)
         sh "$WD" degrade
     else
         # Inline same-order fallback (§3.3 contract): "script missing" must
-        # never turn into "cannot tear down". mkdir first: ':' is a POSIX
-        # special builtin, so a redirection failure on the marker below
-        # would abort the whole script when RUN_DIR is absent (W3-2).
+        # never turn into "cannot tear down".
         mkdir -p "$RUN_DIR" 2>/dev/null
         rm -f "$RUN_DIR/firewall.active"
-        for f in "$LUA_DIR/firewall.sh" \
-                 /data/other_vol/homeproxy/lib/firewall.sh \
-                 /usr/lib/homeproxy/firewall.sh; do
-            [ -f "$f" ] && { sh "$f" stop; break; }
-        done
+        fw=$(resolve_fw) && sh "$fw" stop
         if ls /tmp/dnsmasq.d/homeproxy_*.conf >/dev/null 2>&1; then
             rm -f /tmp/dnsmasq.d/homeproxy_*.conf
             /etc/init.d/dnsmasq restart >/dev/null 2>&1
         fi
-        : > "$RUN_DIR/hp_watchdog.degraded" || true
+        touch "$RUN_DIR/hp_watchdog.degraded" 2>/dev/null || true
     fi
     echo "firewall teardown done (service untouched). 'homeproxy restart' to restore."
     ;;
@@ -463,14 +374,11 @@ generate)
         echo "homeproxy: migrate skipped (uci writer lock busy)" >&2
     fi
     gen_c=0; gen_s=0; cprev=0; sprev=0
-    # In custom routing mode the client config is needed even with main_node
-    # unset: routing rules point at nodes directly.
     routing_mode="$(uci -q get $CONF.config.routing_mode 2>/dev/null)"
-    if [ "$(uci -q get $CONF.config.main_node 2>/dev/null)" != "nil" ] || [ "$routing_mode" = "custom" ]; then
-        # spec 4.7/C-B2-3: file rule-providers read their lists from
-        # $RUN_DIR/providers/ -- sync before generation/validation (same
-        # placement as init.d's sync_rule_files call in start_service).
-        sync_providers "$routing_mode"
+    routing_mode="${routing_mode:-bypass_mainland_china}"
+    outbound_node="$(resolve_outbound_node "$CONF")"
+    if [ "$outbound_node" != "nil" ]; then
+        sync_rule_files "$routing_mode" "$HP_DIR" "$RUN_DIR"
         # C-B2-2: snapshot the current yaml so a failure in this run can
         # restore the previous generation before dying (a cp failure just
         # leaves cprev=0 -- "no prev to restore", non-fatal).
@@ -590,8 +498,26 @@ subscribe)
 update-resources)
     shift
     if [ -z "${1:-}" ] || [ "${1:-}" = "all" ]; then
-        for i in china_ip4 china_ip6 gfw_list china_list; do "$HP_DIR/scripts/update_resources.sh" "$i"; done
-    else "$HP_DIR/scripts/update_resources.sh" "$1"; fi
+        _updated=0; _err=0
+        for i in china_ip4 china_ip6 gfw_list china_list; do
+            HP_NO_RESTART=1 "$HP_DIR/scripts/update_resources.sh" "$i"
+            _rc=$?
+            case "$_rc" in
+                0) _updated=1 ;;
+                3) ;; # already up to date
+                *) _err=1 ;;
+            esac
+        done
+        if [ "$_updated" = "1" ] && proc_running "[m]eow -f $RUN_DIR/meow-"; then
+            "$INIT" restart >/dev/null 2>&1 || _err=1
+        fi
+        exit "$_err"
+    else
+        "$HP_DIR/scripts/update_resources.sh" "$1"
+        _rc=$?
+        [ "$_rc" = "3" ] && exit 0
+        exit "$_rc"
+    fi
     ;;
 nodes) cmd_nodes ;;
 node)

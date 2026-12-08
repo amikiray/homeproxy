@@ -43,10 +43,13 @@ WEB=$HP_BASE/web
 INITD_PERSIST=$HP_BASE/init.d
 MEOW_DIR=/data/other_vol/bin
 MEOW_BIN=$MEOW_DIR/meow
-# meow-los shares this binary via a `ln -f` hardlink -- a private copy
-# costs ~14MB ubifs (2026-11-18 unification freed +14MB). A cross-device
-# mv into $MEOW_BIN silently breaks it; the meow swap below re-creates it.
-LOS_BIN=/data/other_vol/meow-los/bin/meow
+# Optional site-local overrides (persistent, never overwritten by upgrades).
+# Set HP_MEOW_HARDLINKS="/path/one/meow:/path/two/meow" here to keep
+# companion meow instances hardlinked onto $MEOW_BIN's inode across swaps
+# and rollbacks (avoids ~14MB duplicate ubifs copies).
+_cli_hardlinks=${HP_MEOW_HARDLINKS:-}
+[ -f "$HP_BASE/local.env" ] && . "$HP_BASE/local.env" || true
+[ -n "$_cli_hardlinks" ] && HP_MEOW_HARDLINKS=$_cli_hardlinks
 BACKUP_TAR=/data/other_vol/.hp_install_backup.tar.gz
 BACKUP_META=/data/other_vol/.hp_install_meta.sh
 # The meow binary is NOT in BACKUP_TAR (too large for ubifs); keep its
@@ -224,16 +227,26 @@ do_rollback() {
     rm -f "$CONFIRM_FILE" "$BACKUP_META" "$BACKUP_TAR"
 }
 
-# Re-unify the los relay binary onto $MEOW_BIN's inode (see LOS_BIN above):
-# cp -f and a cross-device mv both give the destination a FRESH inode, which
-# silently breaks the bin<->los hardlink. Idempotent; a no-op when los is not
-# installed or MEOW_BIN is absent. A failed ln warns only -- los drift must
+# Re-pin any companion meow hardlink targets onto $MEOW_BIN's inode
+# (configured via colon-separated HP_MEOW_HARDLINKS): cp -f and a cross-device
+# mv both give the destination a FRESH inode, which silently breaks existing
+# hardlinks. Idempotent; a no-op when unset, MEOW_BIN is absent, or a target's
+# parent dir does not exist. A failed ln warns only -- companion drift must
 # not fail an otherwise-good install/rollback.
-unify_los() {
-    [ -x "$MEOW_BIN" ] && [ -d "${LOS_BIN%/*}" ] || return 0
-    ln -f "$MEOW_BIN" "$LOS_BIN" \
-        && log "meow hardlink restored: $LOS_BIN -> $MEOW_BIN" \
-        || log "WARN: could not hardlink $LOS_BIN (los binary may drift)"
+sync_extra_bins() {
+    [ -x "$MEOW_BIN" ] && [ -n "${HP_MEOW_HARDLINKS:-}" ] || return 0
+    _rest=$HP_MEOW_HARDLINKS
+    while [ -n "$_rest" ]; do
+        case "$_rest" in
+            *:*) _dst=${_rest%%:*}; _rest=${_rest#*:} ;;
+            *)   _dst=$_rest; _rest="" ;;
+        esac
+        case "$_dst" in /*) ;; *) continue ;; esac
+        [ -d "${_dst%/*}" ] || continue
+        ln -f "$MEOW_BIN" "$_dst" \
+            && log "meow hardlink restored: $_dst -> $MEOW_BIN" \
+            || log "WARN: could not hardlink $_dst (companion binary may drift)"
+    done
 }
 
 # Restore the pre-install meow binary if we stashed one.
@@ -241,9 +254,9 @@ restore_meow() {
     if [ -f "$MEOW_BACKUP" ]; then
         if cp -f "$MEOW_BACKUP" "$MEOW_BIN" 2>/dev/null && chmod 755 "$MEOW_BIN"; then
             log "meow binary restored."
-            # cp -f is unlink+create too: MEOW_BIN got a fresh inode, so the
-            # los hardlink must be re-pinned on every rollback path as well.
-            unify_los
+            # cp -f is unlink+create too: MEOW_BIN got a fresh inode, so
+            # companion hardlinks must be re-pinned on every rollback path too.
+            sync_extra_bins
         else
             log "WARN: could not restore meow binary."
         fi
@@ -364,12 +377,12 @@ if need_meow; then
     "$m" --version >/dev/null 2>&1 || die "downloaded meow fails to execute -- keeping existing binary"
     # Pre-write space gate (fail-closed): UBIFS reclaims deleted blocks
     # lazily (GC delay), so the room an overwrite frees cannot be counted --
-    # require the FULL new size before touching the old binary (the 2026-11-18
-    # los truncation incident). A failed probe dies too; no restore_meow --
-    # the old binary is still untouched. All math stays in KB (a bytes-side
-    # free*1024 could overflow 32-bit arithmetic and misreport), df -Pk gives
-    # one unwrapped line (POSIXLY_CORRECT= keeps -k pinned at 1K blocks against
-    # an inherited env), and +512KB slack absorbs a post-probe shrink (TOCTOU).
+    # require the FULL new size before touching the old binary. A failed probe
+    # dies too; no restore_meow -- the old binary is still untouched. All math
+    # stays in KB (a bytes-side free*1024 could overflow 32-bit arithmetic and
+    # misreport), df -Pk gives one unwrapped line (POSIXLY_CORRECT= keeps -k
+    # pinned at 1K blocks against an inherited env), and +512KB slack absorbs
+    # a post-probe shrink (TOCTOU).
     sz=$(wc -c < "$m" | tr -d ' ')
     free=$(POSIXLY_CORRECT= df -Pk "$(dirname "$MEOW_BIN")" | awk 'NR==2{print $4}')
     case "$sz" in ''|*[!0-9]*) die "cannot measure size of $m" ;; esac
@@ -393,9 +406,9 @@ if need_meow; then
     # restore the stashed previous binary immediately (U8-3).
     mv -f "$m" "$MEOW_BIN" || { restore_meow; die "failed to install meow binary"; }
     chmod 755 "$MEOW_BIN"
-    # The mv gave MEOW_BIN a fresh inode -- re-unify the los hardlink (see
-    # LOS_BIN above) so bin/ and meow-los/bin/ stay one binary.
-    unify_los
+    # The mv gave MEOW_BIN a fresh inode -- re-pin any configured companion
+    # hardlinks (HP_MEOW_HARDLINKS) so they stay on the same binary.
+    sync_extra_bins
     "$MEOW_BIN" --version >/dev/null 2>&1 || {
         restore_meow
         die "installed meow fails to execute -- restored previous binary"
@@ -404,11 +417,11 @@ if need_meow; then
     log "meow installed: $MEOW_BIN"
 fi
 
-# Idempotent heal: re-unify the bin<->los hardlink even when this run did not
-# swap meow -- a link broken by an older installer's cross-device cp/mv is
-# repaired here on the normal path only (never in trap/rollback-only code).
-# No-op when los or meow is absent.
-unify_los
+# Idempotent heal: re-pin companion hardlinks even when this run did not swap
+# meow -- a link broken by an older installer's cross-device cp/mv is repaired
+# here on the normal path only (never in trap/rollback-only code). No-op when
+# HP_MEOW_HARDLINKS is unset or meow is absent.
+sync_extra_bins
 
 # -- fetch + extract homeproxy source ---------------------------------------
 [ -n "$SRC" ] || die "no source: pass a URL/path arg or set HP_SRC_URL"

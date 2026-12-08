@@ -25,7 +25,7 @@ FAILS_BEFORE_DEGRADE=3    # restart 后再连续 N 次失败 -> degrade
 DEGRADE_LOCK_WAIT=130     # degrade 等锁上限(秒);须大于 restart 的 timeout 120
 
 MEM_WARN_KB=81920         # 连续 2 tick MemAvailable < 80MB -> restart meow-c
-MEM_CRIT_KB=49152         # MemAvailable < 48MB -> 立即 restart meow-c + meow-los
+MEM_CRIT_KB=49152         # MemAvailable < 48MB -> 立即 restart meow-c + 已配置伴生实例
 MEM_RESTART_COOLDOWN=600  # 两次内存触发的 restart 全局最小间隔(秒,防抖)
 MEM_BOOT_GRACE=180        # 开机 3min 内不检查(启动期分配未稳定)
 MEMLOW_COUNT=/tmp/hp_memlow.count    # 连续低水位 tick 计数
@@ -51,7 +51,23 @@ bool_off() { case "$1" in 0|no|off|false|disabled) return 0 ;; *) return 1 ;; es
 
 # --- env + firewall.sh 解析(G2 同款 fallback 链,见 spec §3.2)--------------
 [ -f /etc/homeproxy/env.sh ] && . /etc/homeproxy/env.sh || true
+# Optional site-local overrides (persistent, never overwritten by upgrades).
+# Companion meow instances can be registered via semicolon-separated entries:
+#   HP_COMPANION_INSTANCES="name|pgrep_ere|/etc/init.d/x:/data/other_vol/x/init.d/x"
+[ -f /etc/homeproxy/local.env ] && . /etc/homeproxy/local.env || true
 HP_LUA_DIR="${HP_LIB_DIR:-/usr/lib/homeproxy}"
+HP_INIT_CANDS="/etc/init.d/homeproxy:/data/other_vol/homeproxy/init.d/homeproxy"
+resolve_init() {
+	local rest=$1 f
+	while [ -n "$rest" ]; do
+		case "$rest" in
+			*:*) f=${rest%%:*}; rest=${rest#*:} ;;
+			*)   f=$rest; rest="" ;;
+		esac
+		[ -n "$f" ] && [ -x "$f" ] && { printf '%s\n' "$f"; return 0; }
+	done
+	return 1
+}
 resolve_fw() {
 	local f
 	for f in "$HP_LUA_DIR/firewall.sh" \
@@ -90,7 +106,8 @@ mem_restart_service() {   # $1=init 脚本(-x):rc.common 靠 shebang 分发,
 	fi
 }
 mem_guard() {
-	local up avail now last count cooling f init_c init_l did _k _v
+	local up avail now last count cooling init_c rest spec name tail cands init
+	local targets done_inits did ptag _k _v
 
 	# 开机宽限:启动期分配未稳定,此时重启服务只会放大抖动。
 	up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
@@ -119,36 +136,54 @@ mem_guard() {
 	[ "$now" -gt 0 ] && [ "$last" -gt 0 ] \
 		&& [ $((now - last)) -lt "$MEM_RESTART_COOLDOWN" ] && cooling=1
 
-	init_c=""
-	for f in /etc/init.d/homeproxy /data/other_vol/homeproxy/init.d/homeproxy; do
-		[ -x "$f" ] && { init_c=$f; break; }
-	done
+	init_c=$(resolve_init "$HP_INIT_CANDS") || init_c=""
 
 	if [ "$avail" -lt "$MEM_CRIT_KB" ]; then
-		# crit 水位:立即动作(不计数)——meow-c 与 meow-los(init 存在才动)
-		# 一起重启;冷却期内跳过。
+		# crit 水位:立即动作(不计数)——meow-c 与已配置的伴生实例(init 存在
+		# 才动)一起重启;按 init 路径去重;冷却期内跳过。
 		[ "$cooling" = "1" ] && return 0
-		init_l=""
-		for f in /etc/init.d/meow-los /data/other_vol/meow-los/init.d/meow-los; do
-			[ -x "$f" ] && { init_l=$f; break; }
+		targets=""; done_inits=" "
+		if [ -n "$init_c" ]; then
+			targets="meow-c|$init_c"
+			done_inits="$done_inits$init_c "
+		fi
+		rest=${HP_COMPANION_INSTANCES:-}
+		while [ -n "$rest" ]; do
+			case "$rest" in
+				*\;*) spec=${rest%%\;*}; rest=${rest#*\;} ;;
+				*)    spec=$rest; rest="" ;;
+			esac
+			case "$spec" in *\|*\|*) ;; *) continue ;; esac
+			name=${spec%%|*}; tail=${spec#*|}; cands=${tail#*|}
+			[ -n "$name" ] && [ -n "$cands" ] || continue
+			init=$(resolve_init "$cands") || continue
+			case "$done_inits" in *" $init "*) continue ;; esac
+			done_inits="$done_inits$init "
+			targets="${targets:+$targets;}$name|$init"
 		done
 		# init 全缺时不写冷却戳、不误报 restarted——凭空 arm 10min 冷却
 		# 会压住随后真正可执行的 restart;记一行日志说明本轮放弃。
-		if [ -z "$init_c" ] && [ -z "$init_l" ]; then
+		if [ -z "$targets" ]; then
 			log "mem crit (${avail}kB) but no init script found -- restart skipped, no cooldown armed."
 			return 0
 		fi
 		logger -t homeproxy-watchdog "mem crit: ${avail}kB, restarting meow services" 2>/dev/null || true
 		echo "$now" >"$MEMRESTART_TS" 2>/dev/null || true
 		rm -f "$MEMLOW_COUNT" 2>/dev/null
-		did=""
-		[ -n "$init_c" ] && { mem_restart_service "$init_c" || log "WARN: meow-c restart rc=$?"; did="meow-c"; }
-		[ -n "$init_l" ] && { mem_restart_service "$init_l" || log "WARN: meow-los restart rc=$?"; did="${did:+$did + }meow-los"; }
+		did=""; ptag=""
+		rest=$targets
+		while [ -n "$rest" ]; do
+			case "$rest" in
+				*\;*) spec=${rest%%\;*}; rest=${rest#*\;} ;;
+				*)    spec=$rest; rest="" ;;
+			esac
+			name=${spec%%|*}; init=${spec#*|}
+			mem_restart_service "$init" || log "WARN: $name restart rc=$?"
+			did="${did:+$did + }$name"
+			ptag="${ptag:+$ptag|}$name"
+		done
 		log "mem crit (${avail}kB): restarted $did"
-		case "$did" in
-			"meow-c + meow-los") mem_persist "$avail" "restart-meow-c|meow-los" crit ;;
-			*)                   mem_persist "$avail" "restart-$did" crit ;;
-		esac
+		mem_persist "$avail" "restart-$ptag" crit
 		return 10
 	fi
 
@@ -174,16 +209,16 @@ mem_guard() {
 }
 
 # --- 单实例 RSS 防线:MemAvailable 阈值漏判的场景是"一个实例自己涨到
-#     数百 MB 而全局水位还没到 warn"——musl 分配器在探测/订阅刷新churn下
-#     只留不还(2026-11 实测 meow-los 20h 涨到 305MB,全局 MemAvail 92MB
-#     才触发,且 mem_guard 只会重启 meow-c,打错目标)。按 cmdline 模式找
-#     各实例 pid,读其 VmRSS,超限重启对应 init——绝不动无辜实例。
+#     数百 MB 而全局水位还没到 warn"——musl 分配器在探测/订阅刷新 churn 下
+#     只留不还(实测伴生实例曾 20h 涨到 305MB 而全局 MemAvail 仍在 92MB,
+#     mem_guard 只会重启 meow-c 打错目标)。按 cmdline 模式找各实例 pid,
+#     读其 VmRSS,超限重启对应 init——绝不动无辜实例。
 #     冷却戳独立(RSSRESTART_TS,理由见常量注释);开机宽限与防抖窗口同参。
-RSS_WARN_KB=196608    # 192MB:健康 meow-c ~30-64MB / meow-los ~16-38MB,流量风暴
-                      # 峰值 ~120MB;musl RSS 是终身高水位,阈低了会把"扛过一次
-                      # 大流量"误判成泄漏;观测泄漏 305MB 仍远高此线
+RSS_WARN_KB=196608    # 192MB:健康主/伴生实例 ~16-64MB,流量风暴峰值 ~120MB;
+                      # musl RSS 是终身高水位,阈低了会把"扛过一次大流量"误判
+                      # 成泄漏;观测泄漏 305MB 仍远高此线
 rss_guard() {
-	local up now last spec name pat init pid rss f _k _v did done_inits
+	local up now last rest spec name tail pat cands init pid rss _k _v did done_inits
 
 	up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
 	case "$up" in ''|*[!0-9]*) return 0 ;; esac
@@ -197,15 +232,21 @@ rss_guard() {
 	[ "$now" -gt 0 ] && [ "$last" -gt 0 ] \
 		&& [ $((now - last)) -lt "$MEM_RESTART_COOLDOWN" ] && return 0
 
-	# spec: 实例名|pgrep ERE(锚 "meow -f " 前缀,挡掉 vi/grep 等 argv 提及者;
-	# `.` 转义防 meow-cXyaml 类形近串误配)。超限的每个实例都处理,不取首个
-	# 就收工——meow-c 与 meow-s 共用 init.d/homeproxy,同 init 每 tick 只
-	# 重启一次,否则第二个实例会把刚拉起的服务再杀一遍。
+	# spec: 实例名|pgrep ERE|init 候选链(冒号分隔)。锚 "meow -f " 前缀挡掉
+	# vi/grep 等 argv 提及者;`.` 转义防 meow-cXyaml 类形近串误配。超限的
+	# 每个实例都处理,不取首个就收工——meow-c 与 meow-s 共用 init.d/homeproxy,
+	# 同 init 每 tick 只重启一次,否则第二个实例会把刚拉起的服务再杀一遍。
 	did=""; done_inits=" "
-	for spec in "meow-c|meow -f .*meow-c\.yaml" \
-	            "meow-s|meow -f .*meow-s\.yaml" \
-	            "meow-los|meow -f .*meow-los\.yaml"; do
-		name=${spec%%|*}; pat=${spec##*|}
+	rest="meow-c|meow -f .*meow-c\.yaml|$HP_INIT_CANDS;meow-s|meow -f .*meow-s\.yaml|$HP_INIT_CANDS"
+	[ -n "${HP_COMPANION_INSTANCES:-}" ] && rest="$rest;$HP_COMPANION_INSTANCES"
+	while [ -n "$rest" ]; do
+		case "$rest" in
+			*\;*) spec=${rest%%\;*}; rest=${rest#*\;} ;;
+			*)    spec=$rest; rest="" ;;
+		esac
+		case "$spec" in *\|*\|*) ;; *) continue ;; esac
+		name=${spec%%|*}; tail=${spec#*|}; pat=${tail%%|*}; cands=${tail#*|}
+		[ -n "$name" ] && [ -n "$pat" ] && [ -n "$cands" ] || continue
 		for pid in $(pgrep -f "$pat" 2>/dev/null); do
 			rss=""
 			while read -r _k _v _; do
@@ -213,16 +254,7 @@ rss_guard() {
 			done </proc/$pid/status 2>/dev/null
 			case "$rss" in ''|*[!0-9]*) continue ;; esac
 			[ "$rss" -lt "$RSS_WARN_KB" ] && continue
-			init=""
-			if [ "$name" = meow-los ]; then
-				for f in /etc/init.d/meow-los /data/other_vol/meow-los/init.d/meow-los; do
-					[ -x "$f" ] && { init=$f; break; }
-				done
-			else
-				for f in /etc/init.d/homeproxy /data/other_vol/homeproxy/init.d/homeproxy; do
-					[ -x "$f" ] && { init=$f; break; }
-				done
-			fi
+			init=$(resolve_init "$cands") || init=""
 			if [ -z "$init" ]; then
 				# 无 init 可执行=无救济路径,每 tick 刷日志只剩噪声;
 				# tmpfs 标记使告警每 boot 只记一次(重启自清)。

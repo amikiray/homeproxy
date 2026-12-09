@@ -15,11 +15,12 @@ CFAIL=/tmp/meow-chain.chain.fail  # chain-dead consecutive counter
 LOCK=/tmp/meow-chain.lock         # global single-flight lock (shared with boot.d)
 API_BASE="${CHAIN_API_BASE:-http://127.0.0.1:19091}"
 CHAIN_PROXY="${CHAIN_PROXY:-http://127.0.0.1:12092}"
-CHAIN_GROUP_ENC="${CHAIN_GROUP_ENC:-TransitPool}"
-CHAIN_FALLBACK_ENC="${CHAIN_FALLBACK_ENC:-TransitFallback}"
+CHAIN_POOL_A_ENC="${CHAIN_POOL_A_ENC:-PoolA}"
+CHAIN_POOL_B_ENC="${CHAIN_POOL_B_ENC:-PoolB}"
+CHAIN_MAIN_ENC="${CHAIN_MAIN_ENC:-TransitPool}"
 CHAIN_PROBE_ENC="${CHAIN_PROBE_ENC:-http%3A%2F%2F203.0.113.10%3A18999%2F}"
 CHAIN_EXT_PROBE="${CHAIN_EXT_PROBE:-http://www.gstatic.com/generate_204}"
-SUB_PROFILE="${SUB_PROFILE:-subA}"
+SUB_PROFILES="${SUB_PROFILES:-subA subB}"
 
 for _c in /data/other_vol/homeproxy/lib/common.sh /etc/homeproxy/lib/common.sh /usr/lib/homeproxy/common.sh; do
 	[ -f "$_c" ] && { . "$_c"; break; }
@@ -40,10 +41,10 @@ probe() {
 }
 
 force_group_probe() {
-	curl -sS -o /dev/null --max-time 15 \
-		"$API_BASE/group/$CHAIN_GROUP_ENC/delay?url=$CHAIN_PROBE_ENC&timeout=5000" 2>/dev/null || true
-	curl -sS -o /dev/null --max-time 15 \
-		"$API_BASE/group/$CHAIN_FALLBACK_ENC/delay?url=$CHAIN_PROBE_ENC&timeout=5000" 2>/dev/null || true
+	for _g in "$CHAIN_POOL_A_ENC" "$CHAIN_POOL_B_ENC" "$CHAIN_MAIN_ENC"; do
+		curl -sS -o /dev/null --max-time 15 \
+			"$API_BASE/group/$_g/delay?url=$CHAIN_PROBE_ENC&timeout=5000" 2>/dev/null || true
+	done
 }
 
 run_tmo() {
@@ -97,10 +98,12 @@ if [ "$run" = 0 ]; then
 	exit 0
 fi
 
-# 4) Running arm: keep homeproxy_wan_direct4 seeded even after daytime firewall reloads.
+# 4) Running arm: keep homeproxy_wan_direct4 seeded for all configured providers.
 rm -f "$FAIL"
 if [ -x "$DIR/update-sub.sh" ]; then
-	sh "$DIR/update-sub.sh" --seed-only "$SUB_PROFILE" 9>&- >/dev/null 2>&1 || true
+	for _p in $SUB_PROFILES; do
+		sh "$DIR/update-sub.sh" --seed-only "$_p" 9>&- >/dev/null 2>&1 || true
+	done
 fi
 
 # Uptime grace (fail-closed: WAN may still be coming up).
@@ -142,10 +145,12 @@ elif [ "$n" -eq 2 ]; then
 	force_group_probe
 elif [ "$n" -eq 3 ] || { [ "$n" -le 48 ] && [ $((n % 6)) -eq 0 ]; } \
 	|| { [ "$n" -gt 48 ] && [ $((n % 24)) -eq 0 ]; }; then
-	# Step 3: refresh subscription with bounded decay (30m up to ~4h, then ~2h).
+	# Step 3: refresh configured providers with bounded decay (30m up to ~4h, then ~2h).
 	if cd "$DIR" && [ -x update-sub.sh ]; then
-		log_err "chain dead ($n), running update-sub $SUB_PROFILE"
-		run_tmo 300 sh update-sub.sh "$SUB_PROFILE" 9>&-
+		log_err "chain dead ($n), refreshing providers: $SUB_PROFILES"
+		for _p in $SUB_PROFILES; do
+			run_tmo 300 sh update-sub.sh "$_p" 9>&- || true
+		done
 	else
 		once updskip "update-sub arm skipped: cd $DIR or -x failed"
 	fi

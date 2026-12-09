@@ -18,8 +18,9 @@ FORCE="${FORCE:-0}"
 MIN_NODES=5
 API_BASE="${CHAIN_API_BASE:-http://127.0.0.1:19091}"
 LOCAL_PROXY="${SUB_PROXY:-http://127.0.0.1:12092}"
-CHAIN_GROUP_ENC="${CHAIN_GROUP_ENC:-TransitPool}"
-CHAIN_FALLBACK_ENC="${CHAIN_FALLBACK_ENC:-TransitFallback}"
+CHAIN_POOL_A_ENC="${CHAIN_POOL_A_ENC:-PoolA}"
+CHAIN_POOL_B_ENC="${CHAIN_POOL_B_ENC:-PoolB}"
+CHAIN_MAIN_ENC="${CHAIN_MAIN_ENC:-TransitPool}"
 CHAIN_PROBE_ENC="${CHAIN_PROBE_ENC:-http%3A%2F%2F203.0.113.10%3A18999%2F}"
 
 SEED_ONLY=0
@@ -44,6 +45,7 @@ SUB_MANAGED="$DIR/sub-a.yaml"
 SUB_API="$API_BASE/providers/proxies/$PROFILE"
 SUB_FILTER=""
 SUB_PRIORITY_FILE=""
+SUB_GROUP_ENC="$CHAIN_POOL_A_ENC"
 
 if [ -f "$CONF_FILE" ]; then
 	# shellcheck disable=SC1090
@@ -93,12 +95,14 @@ seed_ipset() {
 		done
 }
 
-# Trigger immediate group health probe so lazy:true url-test/fallback pick up changes.
+# Trigger immediate group health probe on this provider's pool + top url-test group.
 probe_groups() {
+	if [ -n "${SUB_GROUP_ENC:-}" ]; then
+		curl -sS -o /dev/null --max-time 15 \
+			"$API_BASE/group/$SUB_GROUP_ENC/delay?url=$CHAIN_PROBE_ENC&timeout=5000" 2>/dev/null || true
+	fi
 	curl -sS -o /dev/null --max-time 15 \
-		"$API_BASE/group/$CHAIN_GROUP_ENC/delay?url=$CHAIN_PROBE_ENC&timeout=5000" 2>/dev/null || true
-	curl -sS -o /dev/null --max-time 15 \
-		"$API_BASE/group/$CHAIN_FALLBACK_ENC/delay?url=$CHAIN_PROBE_ENC&timeout=5000" 2>/dev/null || true
+		"$API_BASE/group/$CHAIN_MAIN_ENC/delay?url=$CHAIN_PROBE_ENC&timeout=5000" 2>/dev/null || true
 }
 
 if [ "$SEED_ONLY" = 1 ]; then
@@ -354,7 +358,8 @@ awk '
   }' "$tmp.rewritten" >"$tmp.names"
 
 if [ -n "$SUB_FILTER" ]; then
-	expected_parsed="$(grep -cE "$SUB_FILTER" "$tmp.names" 2>/dev/null || true)"
+	# Use -e so leading-hyphen filters (e.g. '-([01]|2)x$') are never parsed as grep flags.
+	expected_parsed="$(grep -cE -e "$SUB_FILTER" "$tmp.names" 2>/dev/null || true)"
 	expected_parsed="${expected_parsed:-0}"
 else
 	expected_parsed="$count"

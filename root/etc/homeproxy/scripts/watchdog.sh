@@ -395,7 +395,7 @@ fi
 if [ "$p_ok" = "1" ] && [ "$a_ok" = "1" ]; then
 	if ! bool_off "$lan_proxy_mode" && [ -f "$RUN_DIR/firewall.active" ] \
 		&& command -v iptables >/dev/null 2>&1; then
-		need_nat=0; need_mangle=0; need_dns=0
+		need_nat=0; need_mangle=0; need_dns=0; need_quic=0
 		proxy_mode=$(uci_get config.proxy_mode); proxy_mode=${proxy_mode:-redirect_tproxy}
 		case "$proxy_mode" in
 			redirect) need_nat=1 ;;
@@ -404,6 +404,11 @@ if [ "$p_ok" = "1" ] && [ "$a_ok" = "1" ]; then
 		esac
 		main_udp_node=$(uci_get config.main_udp_node); main_udp_node=${main_udp_node:-nil}
 		[ "$main_udp_node" = "nil" ] && [ "$routing_mode" != "custom" ] && need_mangle=0
+		if [ "$need_nat" = "1" ]; then
+			case "$routing_mode" in
+				bypass_mainland_china|gfwlist|global) need_quic=1 ;;
+			esac
+		fi
 		_dr=$(uci_get infra.dns_redirect)
 		if bool_on "${_dr:-1}" \
 			&& ! bool_on "$(uci -q get dhcp.@dnsmasq[0].dns_redirect 2>/dev/null)"; then
@@ -420,6 +425,9 @@ if [ "$p_ok" = "1" ] && [ "$a_ok" = "1" ]; then
 		[ "$need_mangle" = "1" ] \
 			&& ! iptables -t mangle -S PREROUTING 2>/dev/null | grep -q ' -j homeproxy_mangle_lanac' \
 			&& missing="$missing tproxy(mangle)"
+		[ "$need_quic" = "1" ] \
+			&& ! iptables -t filter -S FORWARD 2>/dev/null | grep -q ' -j homeproxy_fwd_lanac' \
+			&& missing="$missing quic(filter)"
 		[ "$need_dns" = "1" ] \
 			&& ! iptables -t nat -S PREROUTING 2>/dev/null | grep -q ' -j homeproxy_dns' \
 			&& missing="$missing dns(nat)"

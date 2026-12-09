@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# Companion meow instance template for chained relay -> exit proxying.
+# Companion meow instance template — pure dual-provider chained relay.
 # Copy to /data/other_vol/meow-chain/meow-chain.yaml (chmod 600) and replace
 # all <...> placeholders (RFC 5737 documentation IP 203.0.113.10 is used below).
 mixed-port: 12092
@@ -24,57 +24,56 @@ proxies:
   type: ss
   server: 203.0.113.10
   port: 23302
-  cipher: aes-128-cfb
+  cipher: aes-128-gcm
   password: <EXIT_SS_PASSWORD>
   udp: true
-  dialer-proxy: TransitFallback
-- name: exit-direct
-  type: ss
-  server: 203.0.113.10
-  port: 23302
-  cipher: aes-128-cfb
-  password: <EXIT_SS_PASSWORD>
-  udp: true
+  dialer-proxy: TransitPool
 
 proxy-groups:
-# Transit pool: url-test over file provider, probing a lightweight health
-# endpoint hosted on the real exit server (verifies transit -> exit egress).
-- name: TransitPool
+# Primary provider transit pool (<=2x), probed against exit health server (:18999).
+- name: PoolA
   type: url-test
   use:
   - subA
   exclude-filter: "(^.. TR-|^.. NG-)"
   url: http://203.0.113.10:18999/
-  interval: 300
+  interval: 60
   tolerance: 80
-  lazy: true
+  lazy: false
 
-# Automatic failover: use TransitPool when healthy, fall back to DIRECT
-# (making exit-ss connect directly to 203.0.113.10:23302) if all relays fail.
-- name: TransitFallback
-  type: fallback
-  proxies:
-  - TransitPool
-  - DIRECT
+# Secondary provider transit pool (<=2x), probed against exit health server (:18999).
+- name: PoolB
+  type: url-test
+  use:
+  - subB
+  exclude-filter: "(^.. TR-|^.. NG-)"
   url: http://203.0.113.10:18999/
-  interval: 300
-  lazy: true
+  interval: 60
+  tolerance: 80
+  lazy: false
 
-# Manual selector for API inspection/testing.
-# INVARIANT: route listener traffic directly to exit-ss via IN-PORT rules so
-# dialer-proxy is always preserved.
-- name: ChainSelect
-  type: select
+# Dual-provider selector: picks the faster live provider (120ms hysteresis) and
+# fails over automatically when either provider goes down. Change type to
+# `fallback` (without tolerance) for strict PoolA-primary / PoolB-standby order.
+- name: TransitPool
+  type: url-test
   proxies:
-  - exit-ss
-  - exit-direct
-  - DIRECT
+  - PoolA
+  - PoolB
+  url: http://203.0.113.10:18999/
+  interval: 60
+  tolerance: 120
+  lazy: false
 
 proxy-providers:
   subA:
     type: file
     path: sub-a.yaml
-    filter: '1x$'
+    filter: '-([01]([.][0-9]+)?|2([.]0+)?)x$'
+  subB:
+    type: file
+    path: sub-b.yaml
+    filter: '-([01]([.][0-9]+)?|2([.]0+)?)x$'
 
 rules:
 - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve
@@ -86,9 +85,7 @@ rules:
 - IP-CIDR6,::1/128,DIRECT,no-resolve
 - IP-CIDR6,fc00::/7,DIRECT,no-resolve
 - IP-CIDR6,fe80::/10,DIRECT,no-resolve
-- IN-PORT,23301,exit-ss
-- IN-PORT,12092,exit-ss
-- MATCH,ChainSelect
+- MATCH,exit-ss
 
 # Optional LAN Shadowsocks listener sharing the same outbound chain.
 listeners:

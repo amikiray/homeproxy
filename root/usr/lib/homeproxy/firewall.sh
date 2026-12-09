@@ -639,8 +639,8 @@ emit_src_list() {
 	local d; for d in $mac; do $ip -t "$tbl" -A "$ch" -m mac --mac-source "$d" -j "$tgt" 2>/dev/null; done
 }
 
-# Build the steering chain (homeproxy_redir / homeproxy_mangle). Jumped to
-# only from emit_gate (which already exempts self_mark).
+# Build the steering chain (homeproxy_redir / homeproxy_mangle / homeproxy_fwd).
+# Jumped to only from emit_gate (which already exempts self_mark).
 # Order: local -> wan_proxy -> lan_global -> wan_direct -> routing -> gaming
 #        -> catch-all(port-filtered).
 # Local/private/REPLY exemptions MUST precede dynamic wan_proxy so DNS
@@ -841,8 +841,8 @@ apply_tproxy() {
 apply_quic_reject() {
 	local ip="$1" rset="$2" rej="$3" li
 	$ip -t filter -N homeproxy_quic_act 2>/dev/null || $ip -t filter -F homeproxy_quic_act
-	$ip -t filter -A homeproxy_quic_act -p udp -m multiport --dports 80,443 -j REJECT --reject-with "$rej" 2>/dev/null \
-		|| $ip -t filter -A homeproxy_quic_act -p udp -m multiport --dports 80,443 -j DROP 2>/dev/null
+	$ip -t filter -A homeproxy_quic_act -p udp -j REJECT --reject-with "$rej" 2>/dev/null \
+		|| $ip -t filter -A homeproxy_quic_act -p udp -j DROP 2>/dev/null
 	emit_steering "$ip" filter homeproxy_fwd "$rset" homeproxy_quic_act homeproxy_quic_act
 	emit_gate "$ip" filter homeproxy_fwd_lanac homeproxy_fwd
 	for li in $LAN_IFS; do
@@ -906,13 +906,19 @@ if [ "$ntp_redirect" = "1" ]; then
 	fi
 fi
 
-# Reject QUIC (UDP/80,443) in filter/FORWARD for bypass/gfwlist so browsers
-# switch to TCP immediately; proxy_mainland_china & custom keep QUIC direct
-# or proxied per upstream semantics. Decided before apply_tproxy so emit_gate
-# (mangle) exempts UDP/80,443 up front.
+# Reject QUIC (UDP/80,443) in filter/FORWARD for bypass/gfwlist/global when
+# TCP steering is active so browsers fall back to proxied TCP immediately;
+# UDP-only tproxy, proxy_mainland_china, and custom leave QUIC untouched.
+# Decided before apply_tproxy so emit_gate (mangle) exempts UDP/80,443 up front.
+tcp_arm=0
+case "$proxy_mode" in
+	redirect|redirect_tproxy) tcp_arm=1 ;;
+esac
 quic_reject=0
-if [ "$outbound_node" != "nil" ] && { [ "$routing_mode" = "bypass_mainland_china" ] || [ "$routing_mode" = "gfwlist" ]; }; then
-	quic_reject=1
+if [ "$outbound_node" != "nil" ] && [ "$tcp_arm" = "1" ]; then
+	case "$routing_mode" in
+		bypass_mainland_china|gfwlist|global) quic_reject=1 ;;
+	esac
 fi
 
 # Takeover arms run only with a real outbound; server-only already warned.

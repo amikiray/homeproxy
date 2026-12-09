@@ -170,6 +170,7 @@ ip6tables -w 5 -n -L INPUT >/dev/null 2>&1 && IP6="ip6tables -w 5"
 # TCP-TPROXY arms) -- so stop_fw can flush+delete them unconditionally.
 ALL_CHAINS_NAT="homeproxy_dns homeproxy_ntp homeproxy_redir homeproxy_redir_port homeproxy_redir_act homeproxy_redir_lanac"
 ALL_CHAINS_MANGLE="homeproxy_mangle homeproxy_mangle_port homeproxy_mangle_act homeproxy_mangle_lanac homeproxy_mangle_mark homeproxy_mangle_out homeproxy_tun homeproxy_tun_mark homeproxy_tun_lanac"
+ALL_CHAINS_FILTER="homeproxy_in homeproxy_fwd homeproxy_fwd_lanac homeproxy_quic_act"
 ALL_IPSETS="homeproxy_cn4 homeproxy_cn6 homeproxy_gfw4 homeproxy_gfw6 homeproxy_wan_proxy4 homeproxy_wan_proxy6 homeproxy_wan_direct4 homeproxy_wan_direct6"
 
 # --- teardown -------------------------------------------------------------
@@ -243,8 +244,8 @@ stop_fw() {
 		for _ch in $ALL_CHAINS_NAT; do $ip -t nat -X "$_ch" 2>/dev/null; done
 		for _ch in $ALL_CHAINS_MANGLE; do $ip -t mangle -F "$_ch" 2>/dev/null; done
 		for _ch in $ALL_CHAINS_MANGLE; do $ip -t mangle -X "$_ch" 2>/dev/null; done
-		$ip -F homeproxy_in 2>/dev/null;  $ip -X homeproxy_in 2>/dev/null
-		$ip -F homeproxy_fwd 2>/dev/null; $ip -X homeproxy_fwd 2>/dev/null
+		for _ch in $ALL_CHAINS_FILTER; do $ip -F "$_ch" 2>/dev/null; done
+		for _ch in $ALL_CHAINS_FILTER; do $ip -X "$_ch" 2>/dev/null; done
 	done
 	[ "${1:-}" = "keep_ipsets" ] || {
 		for _s in $ALL_IPSETS; do ipset destroy "$_s" 2>/dev/null; done
@@ -659,19 +660,12 @@ emit_steering() {
 	fi
 	emit_dst_ipset "$ip" "$tbl" "$ch" wan_direct RETURN
 	emit_routing "$ip" "$tbl" "$ch" "$rset"
-	# Block QUIC over UDP/80,443 so clients fall back to TCP (steered above).
-	# mangle has no REJECT, so DROP. Only bypass/gfwlist; upstream lets QUIC
-	# reach the proxy in proxy_mainland_china & custom. Only emitted while
-	# the UDP arm exists (the mangle chain is built solely for UDP TPROXY)
-	# and only under iptables -- v6 UDP is never steered.
-	if [ "$tbl" = "mangle" ] && { [ "$routing_mode" = "bypass_mainland_china" ] || [ "$routing_mode" = "gfwlist" ]; }; then
-		$ip -t "$tbl" -A "$ch" -p udp -m multiport --dports 80,443 -j DROP 2>/dev/null
-	fi
 	emit_src_list "$ip" "$tbl" "$ch" lan_gaming "$act_tgt"
 	$ip -t "$tbl" -A "$ch" -j "$port_tgt"
 }
 
-# Build the per-client gate (lanac). PREROUTING jumps here.
+# Build the per-client gate (lanac). PREROUTING (nat/mangle) or FORWARD
+# (filter QUIC reject) jumps here.
 # $1=ip $2=table $3=chain(gate) $4=steering_target
 emit_gate() {
 	local ip="$1" tbl="$2" ch="$3" tgt="$4"
@@ -685,6 +679,11 @@ emit_gate() {
 	# NTP likewise: while homeproxy_ntp owns udp/123, exempt from UDP TPROXY.
 	[ "$tbl" = "mangle" ] && [ "$ntp_arm" = "1" ] && \
 		$ip -t "$tbl" -A "$ch" -p udp --dport 123 -j RETURN 2>/dev/null
+	# QUIC likewise: while filter/FORWARD owns UDP/80,443 rejection, exempt it
+	# up front so wan_proxy / lan_global / catch-all never steer QUIC into
+	# UDP TPROXY (which blackholes under ECM and bypasses FORWARD REJECT).
+	[ "$tbl" = "mangle" ] && [ "$quic_reject" = "1" ] && \
+		$ip -t "$tbl" -A "$ch" -p udp -m multiport --dports 80,443 -j RETURN 2>/dev/null
 	if [ "$lan_proxy_mode" = "listed_only" ]; then
 		local src_list d
 		if [ "$ip" = "$IP6" ]; then src_list=$(list_ipv6); else src_list=$(list_ipv4); fi
@@ -807,7 +806,8 @@ apply_tcp() {
 # a partial mask preserves unrelated mark bits (e.g. MiWiFi QoS), producing a
 # composite fwmark the exact-match `ip rule fwmark $tproxy_mark` then fails
 # to route -> leaked/dropped traffic. IPv4 only: meow has no v6 UDP TPROXY,
-# so ip6tables never gets a mangle rule (v6 UDP/QUIC stays direct).
+# so ip6tables never gets a mangle rule (v6 UDP stays direct; v6 QUIC
+# UDP/80,443 is rejected in filter/FORWARD when quic_reject=1).
 apply_tproxy() {
 	local ip="$1" rset="$2"
 	# Qualcomm NSS/PPE ECM acceleration strips the TPROXY socket attach on
@@ -830,6 +830,25 @@ apply_tproxy() {
 	emit_steering "$ip" mangle homeproxy_mangle "$rset" homeproxy_mangle_port homeproxy_mangle_act
 	emit_gate "$ip" mangle homeproxy_mangle_lanac homeproxy_mangle
 	hook_prerouting "$ip" mangle "-p udp" homeproxy_mangle_lanac
+}
+
+# --- QUIC reject (filter/FORWARD) -----------------------------------------
+# Reject proxied UDP/80,443 with ICMP Port Unreachable so browsers fall back
+# to TCP immediately instead of stalling on silent mangle DROPs or blackholing
+# into ECM-broken UDP TPROXY. Inserted at the TOP of FORWARD so it precedes
+# fw3's zone ACCEPT rules. Falls back to DROP if xt_REJECT is unavailable.
+# $1=ip $2=rset $3=reject-with
+apply_quic_reject() {
+	local ip="$1" rset="$2" rej="$3" li
+	$ip -t filter -N homeproxy_quic_act 2>/dev/null || $ip -t filter -F homeproxy_quic_act
+	$ip -t filter -A homeproxy_quic_act -p udp -m multiport --dports 80,443 -j REJECT --reject-with "$rej" 2>/dev/null \
+		|| $ip -t filter -A homeproxy_quic_act -p udp -m multiport --dports 80,443 -j DROP 2>/dev/null
+	emit_steering "$ip" filter homeproxy_fwd "$rset" homeproxy_quic_act homeproxy_quic_act
+	emit_gate "$ip" filter homeproxy_fwd_lanac homeproxy_fwd
+	for li in $LAN_IFS; do
+		$ip -t filter -D FORWARD -i "$li" -p udp -m multiport --dports 80,443 -j homeproxy_fwd_lanac 2>/dev/null
+		$ip -t filter -I FORWARD 1 -i "$li" -p udp -m multiport --dports 80,443 -j homeproxy_fwd_lanac 2>/dev/null
+	done
 }
 
 # --- DNS redirect (nat) ----------------------------------------------------
@@ -887,6 +906,15 @@ if [ "$ntp_redirect" = "1" ]; then
 	fi
 fi
 
+# Reject QUIC (UDP/80,443) in filter/FORWARD for bypass/gfwlist so browsers
+# switch to TCP immediately; proxy_mainland_china & custom keep QUIC direct
+# or proxied per upstream semantics. Decided before apply_tproxy so emit_gate
+# (mangle) exempts UDP/80,443 up front.
+quic_reject=0
+if [ "$outbound_node" != "nil" ] && { [ "$routing_mode" = "bypass_mainland_china" ] || [ "$routing_mode" = "gfwlist" ]; }; then
+	quic_reject=1
+fi
+
 # Takeover arms run only with a real outbound; server-only already warned.
 if [ "$outbound_node" != "nil" ]; then
 	case "$proxy_mode" in
@@ -911,6 +939,10 @@ if [ "$outbound_node" != "nil" ]; then
 			while ip rule del fwmark "$tproxy_mark" table "$table_mark" 2>/dev/null; do :; done
 			ip route flush table "$table_mark" 2>/dev/null
 		fi
+	fi
+	if [ "$quic_reject" = "1" ]; then
+		apply_quic_reject "$IP4" "$route_set4" icmp-port-unreachable
+		[ "$ipv6" = "1" ] && [ "$v6_steer" = "1" ] && apply_quic_reject "$IP6" "$route_set6" icmp6-port-unreachable
 	fi
 fi
 

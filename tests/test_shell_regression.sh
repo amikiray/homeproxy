@@ -298,6 +298,39 @@ assert_contains "$FW_RULES" "ip6tables" "ipv6_support=true enables ip6tables"
 assert_contains "$FW_RULES" "2001:db8:1::1/64" "LAN IPv6 prefix 1 emitted"
 assert_contains "$FW_RULES" "2001:db8:2::1/64" "LAN IPv6 prefix 2 emitted"
 
+# Verify QUIC (UDP/80,443) is exempted from mangle TPROXY up front and REJECTed in filter/FORWARD (v4+v6)
+assert_contains "$FW_RULES" "homeproxy_mangle_lanac -p udp -m multiport --dports 80,443 -j RETURN" "QUIC exempted in mangle gate before TPROXY"
+assert_not_contains "$FW_RULES" "homeproxy_mangle -p udp -m multiport --dports 80,443 -j DROP" "old silent mangle DROP removed"
+assert_contains "$FW_RULES" "iptables -w 5 -t filter -A homeproxy_quic_act -p udp -m multiport --dports 80,443 -j REJECT --reject-with icmp-port-unreachable" "v4 QUIC REJECT with icmp-port-unreachable"
+assert_contains "$FW_RULES" "ip6tables -w 5 -t filter -A homeproxy_quic_act -p udp -m multiport --dports 80,443 -j REJECT --reject-with icmp6-port-unreachable" "v6 QUIC REJECT with icmp6-port-unreachable"
+assert_contains "$FW_RULES" "homeproxy_fwd -m set --match-set homeproxy_wan_proxy4 dst -j homeproxy_quic_act" "wan_proxy4 routed to QUIC REJECT"
+assert_contains "$FW_RULES" "iptables -w 5 -t filter -I FORWARD 1 -i br-lan -p udp -m multiport --dports 80,443 -j homeproxy_fwd_lanac" "v4 FORWARD top-of-chain QUIC hook"
+assert_contains "$FW_RULES" "ip6tables -w 5 -t filter -I FORWARD 1 -i br-lan -p udp -m multiport --dports 80,443 -j homeproxy_fwd_lanac" "v6 FORWARD top-of-chain QUIC hook"
+
+# Verify TCP-only redirect mode ALSO installs filter/FORWARD QUIC REJECT, and stop cleans up new filter chains
+: > "$MOCK_LOG"
+PATH="$FW_MOCK/bin" \
+	HP_LIB_DIR="$REPO_ROOT/root/usr/lib/homeproxy" \
+	HP_RES_DIR="$FW_MOCK/res" \
+	HP_RUN_DIR="$FW_MOCK/run" \
+	MOCK_LOG="$MOCK_LOG" MOCK_IPSET_LOG="$MOCK_IPSET_LOG" \
+	MOCK_PMODE="redirect" MOCK_NTP="0" \
+	"$DASH_BIN" "$REPO_ROOT/root/usr/lib/homeproxy/firewall.sh" start >/dev/null 2>&1
+assert_eq "$?" "0" "firewall.sh start (redirect mode) succeeds"
+FW_REDIR_RULES=$(cat "$MOCK_LOG")
+assert_contains "$FW_REDIR_RULES" "homeproxy_quic_act -p udp -m multiport --dports 80,443 -j REJECT --reject-with icmp-port-unreachable" "redirect mode installs QUIC REJECT"
+
+: > "$MOCK_LOG"
+PATH="$FW_MOCK/bin" \
+	HP_LIB_DIR="$REPO_ROOT/root/usr/lib/homeproxy" \
+	HP_RES_DIR="$FW_MOCK/res" \
+	HP_RUN_DIR="$FW_MOCK/run" \
+	MOCK_LOG="$MOCK_LOG" MOCK_IPSET_LOG="$MOCK_IPSET_LOG" \
+	"$DASH_BIN" "$REPO_ROOT/root/usr/lib/homeproxy/firewall.sh" stop >/dev/null 2>&1
+FW_STOP_RULES=$(cat "$MOCK_LOG")
+assert_contains "$FW_STOP_RULES" "-X homeproxy_fwd_lanac" "stop deletes homeproxy_fwd_lanac"
+assert_contains "$FW_STOP_RULES" "-X homeproxy_quic_act" "stop deletes homeproxy_quic_act"
+
 # Verify reload without firewall.active is a no-op
 rm -f "$FW_MOCK/run/firewall.active"
 : > "$MOCK_LOG"

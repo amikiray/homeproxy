@@ -491,6 +491,7 @@ printf 'example.com\n' > "$CC_DIR/hp/resources/china_list.txt"
 printf 'google.com\n' > "$CC_DIR/hp/resources/gfw_list.txt"
 printf '1.0.1.0/24\n' > "$CC_DIR/hp/resources/china_ip4.txt"
 printf '2400::/32\n' > "$CC_DIR/hp/resources/china_ip6.txt"
+: > "$CC_DIR/hp/resources/direct_list.txt"
 printf 'proxies: []\n' > "$CC_DIR/cfg/custom.yaml"
 printf 'proxies:\n  - name: a\n' > "$CC_DIR/cfg/providers/sub-a.yaml"
 printf 'proxies:\n  - name: b\n' > "$CC_DIR/cfg/providers/sub-b.yml"
@@ -526,6 +527,7 @@ sh -c '
 ' _ "$REPO_ROOT/root/usr/lib/homeproxy/common.sh" "$CC_DIR/cfg/custom.yaml" "$CC_DIR/run" "$CC_DIR/hp"
 assert_eq "$?" "0" "sync_custom_providers + sync_rule_files + copy_file_private succeed together"
 assert_eq "$(test -f "$CC_DIR/run/providers/sub-a.yaml" && test -f "$CC_DIR/run/providers/sub-b.yml" && echo ok)" "ok" "sync_rule_files preserves custom provider yaml/yml files"
+assert_eq "$(test -f "$CC_DIR/run/providers/direct_list.txt" && echo ok)" "ok" "sync_rule_files keeps 0-byte direct_list.txt so static custom_config providers do not hit ENOENT"
 perm_cfg=$(ls -l "$CC_DIR/run/meow-c.yaml" | awk '{print $1}')
 perm_sub=$(ls -l "$CC_DIR/run/providers/sub-a.yaml" | awk '{print $1}')
 assert_eq "$perm_cfg" "-rw-------" "copy_file_private creates meow-c.yaml with 0600 permissions"
@@ -534,7 +536,7 @@ assert_eq "$perm_sub" "-rw-------" "sync_custom_providers creates provider files
 # hot_reload_resources tests with mock curl, ps, and firewall.sh
 cat > "$CC_DIR/lib/firewall.sh" <<EOF
 #!/bin/sh
-printf 'rebuild=%s cmd=%s\n' "\${HP_REBUILD_CN:-0}" "\$1" > "$CC_DIR/fw_called.txt"
+printf 'cmd=%s\n' "\$1" > "$CC_DIR/fw_called.txt"
 exit 0
 EOF
 chmod 755 "$CC_DIR/lib/firewall.sh"
@@ -547,7 +549,9 @@ for a in "$@"; do url="$a"; done
 case "$url" in
 	*/version) exit 0 ;;
 	*/providers/rules/china-domain|*/providers/rules/china-ip4|*/providers/rules/china-ip6)
-		if [ "${MOCK_PUT_FAIL:-0}" = "1" ]; then
+		if [ "${MOCK_ALL_404:-0}" = "1" ]; then
+			printf '404'
+		elif [ "${MOCK_PUT_FAIL:-0}" = "1" ]; then
 			printf '500'
 		else
 			printf '204'
@@ -576,7 +580,7 @@ PATH="$CC_DIR/bin:$PATH" HP_LIB_DIR="$CC_DIR/lib" sh -c '
 ' _ "$REPO_ROOT/root/usr/lib/homeproxy/common.sh" "$CC_DIR/hp" "$CC_DIR/run"
 assert_eq "$?" "1" "hot_reload_resources falls back to restart in proxy_mainland_china mode"
 
-# bypass_mainland_china succeeds and calls firewall.sh reload with HP_REBUILD_CN=1
+# bypass_mainland_china succeeds and calls firewall.sh rebuild-cn (0 ms leak window)
 rm -f "$CC_DIR/fw_called.txt"
 PATH="$CC_DIR/bin:$PATH" HP_LIB_DIR="$CC_DIR/lib" sh -c '
 	. "$1"
@@ -584,7 +588,15 @@ PATH="$CC_DIR/bin:$PATH" HP_LIB_DIR="$CC_DIR/lib" sh -c '
 	hot_reload_resources bypass_mainland_china "$2" "$3"
 ' _ "$REPO_ROOT/root/usr/lib/homeproxy/common.sh" "$CC_DIR/hp" "$CC_DIR/run"
 assert_eq "$?" "0" "hot_reload_resources succeeds in bypass_mainland_china mode"
-assert_eq "$(cat "$CC_DIR/fw_called.txt" 2>/dev/null)" "rebuild=1 cmd=reload" "hot_reload_resources invokes firewall.sh reload with HP_REBUILD_CN=1"
+assert_eq "$(cat "$CC_DIR/fw_called.txt" 2>/dev/null)" "cmd=rebuild-cn" "hot_reload_resources invokes atomic firewall.sh rebuild-cn"
+
+# custom mode with zero matching rule providers must fall back to restart
+PATH="$CC_DIR/bin:$PATH" HP_LIB_DIR="$CC_DIR/lib" MOCK_ALL_404=1 sh -c '
+	. "$1"
+	proc_running() { return 0; }
+	hot_reload_resources custom "$2" "$3"
+' _ "$REPO_ROOT/root/usr/lib/homeproxy/common.sh" "$CC_DIR/hp" "$CC_DIR/run"
+assert_eq "$?" "1" "hot_reload_resources falls back to restart in custom mode when 0 rule providers match"
 
 # API 500 on provider PUT must abort and fall back to restart
 rm -f "$CC_DIR/fw_called.txt"
@@ -594,9 +606,10 @@ PATH="$CC_DIR/bin:$PATH" HP_LIB_DIR="$CC_DIR/lib" MOCK_PUT_FAIL=1 sh -c '
 	hot_reload_resources bypass_mainland_china "$2" "$3"
 ' _ "$REPO_ROOT/root/usr/lib/homeproxy/common.sh" "$CC_DIR/hp" "$CC_DIR/run"
 assert_eq "$?" "1" "hot_reload_resources aborts on HTTP 500 from rule-provider PUT"
-assert_eq "$(test -f "$CC_DIR/fw_called.txt" && echo yes || echo no)" "no" "hot_reload_resources skips firewall reload after provider PUT failure"
+assert_eq "$(test -f "$CC_DIR/fw_called.txt" && echo yes || echo no)" "no" "hot_reload_resources skips firewall rebuild-cn after provider PUT failure"
 
-assert_contains "$(cat "$REPO_ROOT/root/usr/lib/homeproxy/firewall.sh")" "HP_REBUILD_CN" "firewall.sh honors HP_REBUILD_CN during reload"
+assert_contains "$(cat "$REPO_ROOT/root/usr/lib/homeproxy/firewall.sh")" "rebuild-cn" "firewall.sh implements atomic rebuild-cn subcommand"
+assert_contains "$(cat "$REPO_ROOT/install.sh")" "resolve_outbound_node homeproxy" "install.sh uses resolve_outbound_node for custom_config awareness"
 assert_contains "$(cat "$REPO_ROOT/root/etc/init.d/homeproxy")" "sync_custom_providers" "init.d stages custom_config sibling providers"
 assert_contains "$(cat "$REPO_ROOT/root/etc/homeproxy/scripts/update_crond.sh")" "custom_config" "update_crond.sh skips UCI subscription sync in custom_config mode"
 

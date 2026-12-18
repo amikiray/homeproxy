@@ -578,12 +578,8 @@ if [ "$hp_disabled" = 0 ]; then
             bool_on "$(uci -q get "homeproxy.$_s.enabled" 2>/dev/null)" && expect_s=1
         done
     fi
-    if [ "$(uci -q get homeproxy.config.routing_mode 2>/dev/null)" = "custom" ]; then
-        _o=$(uci -q get homeproxy.routing.default_outbound 2>/dev/null)
-    else
-        _o=$(uci -q get homeproxy.config.main_node 2>/dev/null)
-    fi
-    [ -n "$_o" ] && [ "$_o" != "nil" ] && expect_c=1
+    _o=$(resolve_outbound_node homeproxy)
+    [ "$_o" != "nil" ] && expect_c=1
 fi
 meow_expected=0
 { [ "$expect_c" = 1 ] || [ "$expect_s" = 1 ]; } && meow_expected=1

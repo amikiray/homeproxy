@@ -510,6 +510,8 @@ migrate)
 # migrate commits UCI -> hold the shared writer lock; the updater below
 # acquires the same lock itself, so release before invoking it.
 subscribe)
+    _cc=$(uci_get "config.custom_config")
+    [ -n "$_cc" ] && echo "warning: config.custom_config is set ($_cc) -- UCI nodes are ignored while custom_config is active." >&2
     if uci_lock_acquire; then
         lua "$LUA_DIR/migrate_config.lua" || die "migrate failed"
         uci_lock_release
@@ -554,6 +556,8 @@ main-node)
             node_exists "$2" || die "no such node: $2"
             node_quarantined "$2" && echo "warning: node '$2' is quarantined (unsupported by meow) -- generation falls back to direct." >&2 ;; esac
         uci_set "config.main_node" "$2" || die "set failed"; echo "main_node=$2"
+        _cc=$(uci_get "config.custom_config")
+        [ -n "$_cc" ] && echo "warning: config.custom_config is set ($_cc) -- main_node is ignored while custom_config is active." >&2
     fi ;;
 routing-mode)
     if [ -z "${2:-}" ]; then uci_get "config.routing_mode"; else

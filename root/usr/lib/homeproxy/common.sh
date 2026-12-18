@@ -234,7 +234,7 @@ hot_reload_resources() { # $1 = routing_mode (opt), $2 = hp_dir (opt), $3 = run_
 
 	sync_rule_files "$rmode" "$hp_dir" "$run_dir"
 
-	for p in china-domain gfw-domain china-ip4 china-ip6 direct-domain proxy-domain; do
+	for p in china-domain gfw-domain china-ip4 china-ip6 direct-domain proxy-domain direct-ip proxy-ip; do
 		code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -X PUT "$api/providers/rules/$p" 2>/dev/null)
 		case "$code" in
 			200|204) ok=$((ok + 1)) ;;
@@ -242,13 +242,14 @@ hot_reload_resources() { # $1 = routing_mode (opt), $2 = hp_dir (opt), $3 = run_
 			*) return 1 ;;
 		esac
 	done
-	if [ "$rmode" = "bypass_mainland_china" ] && [ "$ok" -eq 0 ]; then
-		return 1
-	fi
+	case "$rmode" in
+		bypass_mainland_china|custom)
+			[ "$ok" -eq 0 ] && return 1 ;;
+	esac
 
 	if [ -f "$run_dir/firewall.active" ] && [ "$rmode" = "bypass_mainland_china" ]; then
 		fw=$(resolve_fw) || return 1
-		HP_REBUILD_CN=1 sh "$fw" reload >/dev/null 2>&1 || return 1
+		sh "$fw" rebuild-cn >/dev/null 2>&1 || return 1
 	fi
 	return 0
 }
@@ -281,11 +282,11 @@ sync_rule_files() {
 	mkdir -p "$prov_dir" || return 0
 	want="china_list.txt gfw_list.txt china_ip4.txt china_ip6.txt"
 	for f in direct_list.txt proxy_list.txt; do
-		[ -s "$hp_dir/resources/$f" ] && want="$want $f"
+		[ -f "$hp_dir/resources/$f" ] && want="$want $f"
 	done
 	if [ "$rmode" = "custom" ]; then
 		for f in direct_ip.txt proxy_ip.txt; do
-			[ -s "$hp_dir/resources/$f" ] && want="$want $f"
+			[ -f "$hp_dir/resources/$f" ] && want="$want $f"
 		done
 	fi
 	for f in $want; do

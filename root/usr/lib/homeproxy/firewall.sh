@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 # HomeProxy firewall glue for legacy iptables (fw3) routers without nftables/fw4.
-# Usage: firewall.sh {start|stop|restart|reload}
+# Usage: firewall.sh {start|stop|restart|reload|rebuild-cn}
 # Builds ipsets + iptables/ip6tables rules to steer LAN traffic into meow
 # (TCP redirect, IPv4-only UDP tproxy, DNS hijack) honoring routing_mode and
 # LAN control. meow owns NO firewall state (every listener is firewall:false);
@@ -36,8 +36,8 @@ uci_get() { uci -q get "$CFG.$1" 2>/dev/null; }
 
 cmd=${1:-}
 case "$cmd" in
-	start|stop|restart|reload) ;;
-	*) echo "usage: $0 {start|stop|restart|reload}" >&2; exit 2 ;;
+	start|stop|restart|reload|rebuild-cn) ;;
+	*) echo "usage: $0 {start|stop|restart|reload|rebuild-cn}" >&2; exit 2 ;;
 esac
 
 # Serialize all firewall mutations (init.d start/stop vs fw3 hotplug reload vs
@@ -54,7 +54,7 @@ trap 'exit 130' INT
 # Re-verify firewall.active AFTER acquiring the lock: a concurrent `stop`
 # removes the flag before tearing down chains, closing the reload-vs-stop
 # LAN blackhole race.
-if [ "$cmd" = "reload" ] && [ ! -f "$RUN_DIR/firewall.active" ]; then
+if { [ "$cmd" = "reload" ] || [ "$cmd" = "rebuild-cn" ]; } && [ ! -f "$RUN_DIR/firewall.active" ]; then
 	exit 0
 fi
 
@@ -382,7 +382,50 @@ apply_fw_pre() {
 	$ip -I INPUT -j homeproxy_in 2>/dev/null
 }
 
+# Populate a temp set then swap it into place. ipset swap works even when the
+# target is still referenced by live iptables rules (destroy would fail with
+# EBUSY and the recreate with EEXIST), so `start` stays idempotent on re-run
+# and `rebuild-cn` swaps updated CN lists with a 0 ms leak window.
+build_ipset() {
+	local name="$1" file="$2" fam="$3"
+	local tmp="${name}_$$"
+	ipset destroy "$tmp" 2>/dev/null
+	ipset create "$tmp" hash:net family "$fam" maxelem 65536 2>/dev/null || return 1
+	if [ -n "$file" ] && [ -f "$file" ]; then
+		awk -v n="$tmp" '{sub(/^[ \t\r]+/,""); sub(/[ \t\r]+$/,"")} NF && !/^#/ {print "add "n" "$0}' "$file" 2>/dev/null | ipset restore -exist 2>/dev/null
+	fi
+	if ! ipset create "$name" hash:net family "$fam" maxelem 65536 -exist 2>/dev/null; then
+		ipset destroy "$name" 2>/dev/null
+		ipset create "$name" hash:net family "$fam" maxelem 65536 2>/dev/null \
+			|| { ipset destroy "$tmp" 2>/dev/null; return 1; }
+	fi
+	ipset swap "$tmp" "$name" 2>/dev/null \
+		|| { ipset destroy "$tmp" 2>/dev/null; return 1; }
+	ipset destroy "$tmp" 2>/dev/null
+}
+
 [ "$cmd" = "stop" ] && { stop_fw; exit 0; }
+# Hot-swap CN ipsets in place without flushing or unhooking any iptables chains
+# (0 ms direct-leak window; refuses to swap an empty china_ip4.txt).
+if [ "$cmd" = "rebuild-cn" ]; then
+	if [ "$lan_proxy_mode" = "disabled" ] || [ "$(resolve_outbound_node "$CFG")" = "nil" ]; then
+		exit 0
+	fi
+	case "$routing_mode" in
+		bypass_mainland_china|proxy_mainland_china) ;;
+		*) exit 0 ;;
+	esac
+	[ -s "$RES_DIR/china_ip4.txt" ] || {
+		echo "homeproxy: rebuild-cn skipped: $RES_DIR/china_ip4.txt is missing or empty." >&2
+		exit 1
+	}
+	build_ipset homeproxy_cn4 "$RES_DIR/china_ip4.txt" inet || exit 1
+	if [ "$ipv6" = "1" ] && [ -s "$RES_DIR/china_ip6.txt" ] && ipset list homeproxy_cn6 >/dev/null 2>&1; then
+		build_ipset homeproxy_cn6 "$RES_DIR/china_ip6.txt" inet6 || \
+			echo "homeproxy: WARNING: v6 CN ipset rebuild failed -- keeping existing homeproxy_cn6." >&2
+	fi
+	exit 0
+fi
 # start AND restart both purge first; reload preserves existing ipsets (and
 # dnsmasq-learned entries) plus any healthy NTP responder.
 case "$cmd" in
@@ -411,42 +454,19 @@ if [ "$lan_proxy_mode" = "disabled" ]; then
 	exit 0
 fi
 
-# Effective outbound the takeover arms would steer into (same source init.d
-# uses): custom routes via routing.default_outbound, every other mode via
-# config.main_node. nil == server-only deployment: installing the
-# redirect/tproxy arms would blackhole LAN traffic into a nonexistent
-# proxy, so warn and skip them (their mode ipsets are skipped too -- an
-# empty-set abort must not tear down a pure-server box). The server filter
-# accepts above and the dnsmasq DNS hijack below still run.
-outbound_node=$(uci_get "config.main_node")
-[ "$routing_mode" = "custom" ] && outbound_node=$(uci_get "routing.default_outbound")
-outbound_node=${outbound_node:-nil}
+# Effective outbound the takeover arms would steer into (shared helper with
+# init.d/CLI/watchdog): config.custom_config wins first, then custom routes via
+# routing.default_outbound, every other mode via config.main_node. nil ==
+# server-only deployment: installing the redirect/tproxy arms would blackhole
+# LAN traffic into a nonexistent proxy, so warn and skip them (their mode ipsets
+# are skipped too -- an empty-set abort must not tear down a pure-server box).
+# The server filter accepts above and the dnsmasq DNS hijack below still run.
+outbound_node=$(resolve_outbound_node "$CFG")
 if [ "$outbound_node" = "nil" ]; then
 	echo "homeproxy: WARNING: no outbound configured (main_node/default_outbound=nil) -- LAN steering arms skipped; only server filter accepts + DNS hijack applied." >&2
 fi
 
 # --- ipsets ---------------------------------------------------------------
-# Populate a temp set then swap it into place. ipset swap works even when the
-# target is still referenced by live iptables rules (destroy would fail with
-# EBUSY and the recreate with EEXIST), so `start` stays idempotent on re-run
-# and across fw3 reloads.
-build_ipset() {
-	local name="$1" file="$2" fam="$3"
-	local tmp="${name}_$$"
-	ipset destroy "$tmp" 2>/dev/null
-	ipset create "$tmp" hash:net family "$fam" maxelem 65536 2>/dev/null || return 1
-	if [ -n "$file" ] && [ -f "$file" ]; then
-		awk -v n="$tmp" '{sub(/^[ \t\r]+/,""); sub(/[ \t\r]+$/,"")} NF && !/^#/ {print "add "n" "$0}' "$file" 2>/dev/null | ipset restore -exist 2>/dev/null
-	fi
-	if ! ipset create "$name" hash:net family "$fam" maxelem 65536 -exist 2>/dev/null; then
-		ipset destroy "$name" 2>/dev/null
-		ipset create "$name" hash:net family "$fam" maxelem 65536 2>/dev/null \
-			|| { ipset destroy "$tmp" 2>/dev/null; return 1; }
-	fi
-	ipset swap "$tmp" "$name" 2>/dev/null \
-		|| { ipset destroy "$tmp" 2>/dev/null; return 1; }
-	ipset destroy "$tmp" 2>/dev/null
-}
 # dynamic set (no file) -- dnsmasq populates it. -exist keeps entries on a
 # re-apply instead of wiping what dnsmasq already learned.
 build_ipset_empty() {

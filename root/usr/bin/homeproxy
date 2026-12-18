@@ -154,7 +154,7 @@ gen_rollback() {
 }
 
 cmd_status() {
-    local st=stopped mb ver enabled
+    local st=stopped mb ver enabled custom_cfg
     # spec 8.4 unified probe: procd runs "meow -f /var/run/homeproxy/meow-{c,s}.yaml".
     proc_running "[m]eow -f $RUN_DIR/meow-" && st=running
     echo "$st"
@@ -162,6 +162,8 @@ cmd_status() {
     # init.d's config_get_bool ... "1").
     enabled=$(uci_get config.enabled)
     echo "enabled: ${enabled:-1}"
+    custom_cfg=$(uci_get config.custom_config)
+    [ -n "$custom_cfg" ] && echo "custom_config: $custom_cfg"
     mb="$(meow_bin)"
     ver=""
     [ -n "$mb" ] && ver="$("$mb" --version 2>/dev/null | sed -n '1p')"
@@ -385,6 +387,7 @@ generate)
     gen_c=0; gen_s=0; cprev=0; sprev=0
     routing_mode="$(uci -q get $CONF.config.routing_mode 2>/dev/null)"
     routing_mode="${routing_mode:-bypass_mainland_china}"
+    custom_config="$(uci -q get $CONF.config.custom_config 2>/dev/null)"
     outbound_node="$(resolve_outbound_node "$CONF")"
     if [ "$outbound_node" != "nil" ]; then
         sync_rule_files "$routing_mode" "$HP_DIR" "$RUN_DIR"
@@ -392,12 +395,18 @@ generate)
         # restore the previous generation before dying (a cp failure just
         # leaves cprev=0 -- "no prev to restore", non-fatal).
         if [ -e "$RUN_DIR/meow-c.yaml" ]; then
-            cp -f "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-c.yaml.hp-prev" 2>/dev/null && cprev=1
+            copy_file_private "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-c.yaml.hp-prev" && cprev=1
         elif [ -e "$RUN_DIR/meow-c.yaml.hp-prev" ]; then
             cprev=1
         fi
-        lua "$LUA_DIR/generate_client.lua" || { gen_rollback; die "client generation failed"; }
-        [ -f "$RUN_DIR/meow-c.yaml" ] || { gen_rollback; die "meow-c.yaml missing after generation"; }
+        if [ -n "$custom_config" ]; then
+            [ -f "$custom_config" ] && [ -r "$custom_config" ] || { gen_rollback; die "custom_config not readable: $custom_config"; }
+            sync_custom_providers "$custom_config" "$RUN_DIR" || { gen_rollback; die "failed to sync custom providers"; }
+            copy_file_private "$custom_config" "$RUN_DIR/meow-c.yaml" || { gen_rollback; die "failed to stage custom_config"; }
+        else
+            lua "$LUA_DIR/generate_client.lua" || { gen_rollback; die "client generation failed"; }
+            [ -f "$RUN_DIR/meow-c.yaml" ] || { gen_rollback; die "meow-c.yaml missing after generation"; }
+        fi
         gen_c=1
     fi
     # Server-enabled gate (spec C3): run the server generator when EITHER the
@@ -443,10 +452,10 @@ generate)
     if [ -n "$MB" ]; then
         if [ "$gen_c" = "1" ]; then
             if ! "$MB" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR"; then
-                # A bad *unused* node (materialized as a probe outbound) can
-                # fail the whole-config check; retry once without them, same
-                # contract as init.d (spec 8.1/8.2, HP_MATERIALIZE_ALL_NODES).
-                if [ "${HP_MATERIALIZE_ALL_NODES:-1}" != "0" ]; then
+                if [ -z "$custom_config" ] && [ "${HP_MATERIALIZE_ALL_NODES:-1}" != "0" ]; then
+                    # A bad *unused* node (materialized as a probe outbound) can
+                    # fail the whole-config check; retry once without them, same
+                    # contract as init.d (spec 8.1/8.2, HP_MATERIALIZE_ALL_NODES).
                     echo "homeproxy: meow -t failed; retrying with HP_MATERIALIZE_ALL_NODES=0" >&2
                     HP_MATERIALIZE_ALL_NODES=0 lua "$LUA_DIR/generate_client.lua" || { gen_rollback; die "client regeneration failed"; }
                     if [ ! -f "$RUN_DIR/meow-c.yaml" ] || ! "$MB" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR"; then
@@ -501,6 +510,8 @@ migrate)
 # migrate commits UCI -> hold the shared writer lock; the updater below
 # acquires the same lock itself, so release before invoking it.
 subscribe)
+    _cc=$(uci_get "config.custom_config")
+    [ -n "$_cc" ] && echo "warning: config.custom_config is set ($_cc) -- UCI nodes are ignored while custom_config is active." >&2
     if uci_lock_acquire; then
         lua "$LUA_DIR/migrate_config.lua" || die "migrate failed"
         uci_lock_release
@@ -522,7 +533,9 @@ update-resources)
             esac
         done
         if [ "$_updated" = "1" ] && proc_running "[m]eow -f $RUN_DIR/meow-"; then
-            "$INIT" restart >/dev/null 2>&1 || _err=1
+            if ! hot_reload_resources "" "$HP_DIR" "$RUN_DIR"; then
+                "$INIT" restart >/dev/null 2>&1 || _err=1
+            fi
         fi
         exit "$_err"
     else
@@ -543,6 +556,8 @@ main-node)
             node_exists "$2" || die "no such node: $2"
             node_quarantined "$2" && echo "warning: node '$2' is quarantined (unsupported by meow) -- generation falls back to direct." >&2 ;; esac
         uci_set "config.main_node" "$2" || die "set failed"; echo "main_node=$2"
+        _cc=$(uci_get "config.custom_config")
+        [ -n "$_cc" ] && echo "warning: config.custom_config is set ($_cc) -- main_node is ignored while custom_config is active." >&2
     fi ;;
 routing-mode)
     if [ -z "${2:-}" ]; then uci_get "config.routing_mode"; else

@@ -178,8 +178,11 @@ start_service() {
             proxy_mode="redirect_tproxy" ;;
     esac
 
-    local outbound_node
-    if [ "$routing_mode" != "custom" ]; then
+    local custom_config outbound_node
+    config_get custom_config "config" "custom_config" ""
+    if [ -n "$custom_config" ]; then
+        outbound_node="custom_config"
+    elif [ "$routing_mode" != "custom" ]; then
         config_get outbound_node "config" "main_node" "nil"
     else
         config_get outbound_node "routing" "default_outbound" "nil"
@@ -214,27 +217,13 @@ start_service() {
         # previous file is restored (stop_service preserves .hp-prev across
         # restart/reload so rollback still works after stop+start).
         if [ -e "$RUN_DIR/meow-c.yaml" ]; then
-            cp -f "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-c.yaml.hp-prev" 2>/dev/null && cprev=1
+            copy_file_private "$RUN_DIR/meow-c.yaml" "$RUN_DIR/meow-c.yaml.hp-prev" && cprev=1
         elif [ -e "$RUN_DIR/meow-c.yaml.hp-prev" ]; then
             cprev=1
         fi
-        local crc=0
-        lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH" || crc=$?
-        if [ "$crc" != "0" ] || [ ! -e "$RUN_DIR/meow-c.yaml" ]; then
-            log "Error: failed to generate client configuration (rc=$crc)."
-            if [ "$cprev" = "1" ]; then
-                mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
-            else
-                rm -f "$RUN_DIR/meow-c.yaml"
-            fi
-            teardown_takeover
-            return 1
-        elif ! "$PROG" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR" 2>>"$LOG_PATH"; then
-            log "Config check failed; retrying without per-node probe outbounds..."
-            crc=0
-            HP_MATERIALIZE_ALL_NODES=0 lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH" || crc=$?
-            if [ "$crc" != "0" ] || [ ! -e "$RUN_DIR/meow-c.yaml" ] || ! "$PROG" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR" 2>>"$LOG_PATH"; then
-                log "Error: wrong client configuration detected."
+        if [ -n "$custom_config" ]; then
+            if [ ! -f "$custom_config" ] || [ ! -r "$custom_config" ]; then
+                log "Error: custom_config not readable: $custom_config"
                 if [ "$cprev" = "1" ]; then
                     mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
                 else
@@ -243,7 +232,55 @@ start_service() {
                 teardown_takeover
                 return 1
             fi
-            log "Config OK after disabling per-node probe outbounds (ping-all unavailable this run)."
+            if ! sync_custom_providers "$custom_config" "$RUN_DIR" || \
+               ! copy_file_private "$custom_config" "$RUN_DIR/meow-c.yaml"; then
+                log "Error: failed to stage custom_config: $custom_config"
+                if [ "$cprev" = "1" ]; then
+                    mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+                else
+                    rm -f "$RUN_DIR/meow-c.yaml"
+                fi
+                teardown_takeover
+                return 1
+            fi
+            if ! "$PROG" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR" 2>>"$LOG_PATH"; then
+                log "Error: custom_config validation failed: $custom_config"
+                if [ "$cprev" = "1" ]; then
+                    mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+                else
+                    rm -f "$RUN_DIR/meow-c.yaml"
+                fi
+                teardown_takeover
+                return 1
+            fi
+        else
+            local crc=0
+            lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH" || crc=$?
+            if [ "$crc" != "0" ] || [ ! -e "$RUN_DIR/meow-c.yaml" ]; then
+                log "Error: failed to generate client configuration (rc=$crc)."
+                if [ "$cprev" = "1" ]; then
+                    mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+                else
+                    rm -f "$RUN_DIR/meow-c.yaml"
+                fi
+                teardown_takeover
+                return 1
+            elif ! "$PROG" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR" 2>>"$LOG_PATH"; then
+                log "Config check failed; retrying without per-node probe outbounds..."
+                crc=0
+                HP_MATERIALIZE_ALL_NODES=0 lua "$HP_LUA_DIR/generate_client.lua" 2>>"$LOG_PATH" || crc=$?
+                if [ "$crc" != "0" ] || [ ! -e "$RUN_DIR/meow-c.yaml" ] || ! "$PROG" -f "$RUN_DIR/meow-c.yaml" -t -d "$RUN_DIR" 2>>"$LOG_PATH"; then
+                    log "Error: wrong client configuration detected."
+                    if [ "$cprev" = "1" ]; then
+                        mv -f "$RUN_DIR/meow-c.yaml.hp-prev" "$RUN_DIR/meow-c.yaml"
+                    else
+                        rm -f "$RUN_DIR/meow-c.yaml"
+                    fi
+                    teardown_takeover
+                    return 1
+                fi
+                log "Config OK after disabling per-node probe outbounds (ping-all unavailable this run)."
+            fi
         fi
     fi
 

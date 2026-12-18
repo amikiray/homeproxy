@@ -526,6 +526,7 @@ if act == "state" or act == "status" then
 		running = running,
 		version = version,
 		main_node = uci:get(CONF, "config", "main_node") or "nil",
+		custom_config = uci:get(CONF, "config", "custom_config") or "",
 		routing_mode = uci:get(CONF, "config", "routing_mode") or "bypass_mainland_china",
 		proxy_mode = pm,
 		lan_proxy_mode = uci:get(CONF, "control", "lan_proxy_mode") or "disabled",
@@ -535,7 +536,7 @@ if act == "state" or act == "status" then
 elseif act == "config" or act == "settings" then
 	uci:load(CONF)
 	local KEEP = {
-		config = { main_node = 1, main_udp_node = 1, routing_mode = 1, proxy_mode = 1,
+		config = { main_node = 1, main_udp_node = 1, custom_config = 1, routing_mode = 1, proxy_mode = 1,
 			enabled = 1, ipv6_support = 1, dns_server = 1, china_dns_server = 1, routing_port = 1 },
 		subscription = { subscription_url = 1, update_via_proxy = 1, user_agent = 1,
 			packet_encoding = 1, filter_nodes = 1, filter_keywords = 1, allow_insecure = 1 },
@@ -590,6 +591,11 @@ elseif act == "add_node" then
 	json_raw(r.stdout)
 
 elseif act == "set_main_node" then
+	uci:load(CONF)
+	local cc = uci:get(CONF, "config", "custom_config")
+	if type(cc) == "string" and cc ~= "" then
+		json_err("config.custom_config is active (" .. cc .. "); edit custom config instead of main_node")
+	end
 	local body = read_required_body():gsub("[\r\n]", ""):gsub("^node=", "")
 	if body == "" then json_err("missing node") end
 	if body ~= "nil" and body ~= "urltest" and body:find("[^A-Za-z0-9_%-]") then
@@ -954,6 +960,11 @@ wait
 	json_raw('{"ok":true,"google":' .. g_json .. ',"baidu":' .. b_json .. '}')
 
 elseif act == "subscribe" then
+	uci:load(CONF)
+	local cc = uci:get(CONF, "config", "custom_config")
+	if type(cc) == "string" and cc ~= "" then
+		json_err("config.custom_config is active (" .. cc .. "); subscriptions are managed outside UCI")
+	end
 	local logs = {}
 	local ok_m = hp.with_lock(LOCK_DIR, function()
 		local r = hp.executeCommand("lua " .. hp.shellQuote(LIB_DIR .. "/migrate_config.lua") .. " 2>&1")

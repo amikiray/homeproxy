@@ -160,7 +160,12 @@ resolve_init() {
 
 # Single source of truth for effective client outbound (init.d/firewall/CLI/watchdog).
 resolve_outbound_node() {
-	local cfg="${1:-homeproxy}" rmode ob
+	local cfg="${1:-homeproxy}" cc rmode ob
+	cc=$(uci -q get "$cfg.config.custom_config" 2>/dev/null)
+	if [ -n "$cc" ]; then
+		printf 'custom_config\n'
+		return 0
+	fi
 	rmode=$(uci -q get "$cfg.config.routing_mode" 2>/dev/null)
 	rmode=${rmode:-bypass_mainland_china}
 	if [ "$rmode" = "custom" ]; then
@@ -169,6 +174,84 @@ resolve_outbound_node() {
 		ob=$(uci -q get "$cfg.config.main_node" 2>/dev/null)
 	fi
 	printf '%s\n' "${ob:-nil}"
+}
+
+# Atomically copy a file with mode 0600 from creation (no world-readable window
+# for configs or provider files that hold credentials/private keys).
+copy_file_private() { # $1 = src, $2 = dst
+	local src="$1" dst="$2" tmp="$2.tmp.$$"
+	if ( umask 077; cat "$src" > "$tmp" ) 2>/dev/null && mv -f "$tmp" "$dst" 2>/dev/null; then
+		return 0
+	fi
+	rm -f "$tmp" 2>/dev/null
+	return 1
+}
+
+# Stage sibling proxy-provider YAML files from $(dirname "$custom_cfg")/providers/
+# into $run_dir/providers/ (0600) so `meow -d $run_dir` can load them without
+# escaping its home dir or writing to flash at runtime.
+sync_custom_providers() { # $1 = custom_cfg, $2 = run_dir (default $RUN_DIR)
+	local custom_cfg="$1"
+	local run_dir="${2:-${RUN_DIR:-/var/run/homeproxy}}"
+	local src_dir prov_dir f base
+	src_dir="$(dirname "$custom_cfg")/providers"
+	[ -d "$src_dir" ] || return 0
+	prov_dir="$run_dir/providers"
+	mkdir -p "$prov_dir" || return 1
+	for f in "$src_dir"/*.yaml "$src_dir"/*.yml; do
+		[ -f "$f" ] || continue
+		base=${f##*/}
+		copy_file_private "$f" "$prov_dir/$base" || return 1
+	done
+	return 0
+}
+
+# Hot-reload updated geodata rule providers + CN ipsets without restarting meow
+# (avoids dropping active LAN/WireGuard/RDP sessions). Returns 0 if applied live,
+# non-zero when the caller must fall back to a full service restart (e.g.
+# gfwlist/proxy_mainland_china modes whose dnsmasq confs embed list files).
+hot_reload_resources() { # $1 = routing_mode (opt), $2 = hp_dir (opt), $3 = run_dir (opt)
+	local rmode="${1:-}"
+	local hp_dir="${2:-${HP_DIR:-${HP_RES_DIR:+${HP_RES_DIR%/resources}}}}"
+	hp_dir="${hp_dir:-/etc/homeproxy}"
+	local run_dir="${3:-${RUN_DIR:-/var/run/homeproxy}}"
+	local api="${HP_API_URL:-http://127.0.0.1:19290}"
+	local p code ok=0 fw
+
+	if [ -z "$rmode" ]; then
+		rmode=$(uci -q get homeproxy.config.routing_mode 2>/dev/null)
+		rmode=${rmode:-bypass_mainland_china}
+	fi
+	# Modes that compile resource lists into /tmp/dnsmasq.d/*.conf still need a
+	# full restart so dnsmasq reloads the updated domain sets.
+	case "$rmode" in
+		gfwlist|proxy_mainland_china) return 1 ;;
+	esac
+
+	command -v curl >/dev/null 2>&1 || return 1
+	proc_running "[m]eow -f $run_dir/meow-c.yaml" || return 1
+	curl -fsS --max-time 5 "$api/version" >/dev/null 2>&1 || return 1
+
+	sync_rule_files "$rmode" "$hp_dir" "$run_dir"
+
+	for p in china-domain gfw-domain china-ip4 china-ip6 direct-domain proxy-domain direct-ip proxy-ip; do
+		code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 -X PUT "$api/providers/rules/$p" 2>/dev/null)
+		case "$code" in
+			200|204) ok=$((ok + 1)) ;;
+			404) ;; # provider not declared in current config
+			*) return 1 ;;
+		esac
+	done
+	case "$rmode" in
+		bypass_mainland_china|custom)
+			[ "$ok" -eq 0 ] && return 1 ;;
+	esac
+
+	if [ -f "$run_dir/firewall.active" ] && [ "$rmode" = "bypass_mainland_china" ]; then
+		fw=$(resolve_fw) || return 1
+		sh "$fw" rebuild-cn >/dev/null 2>&1 || return 1
+	fi
+	return 0
 }
 
 # Materialize a behavior:domain provider file: bare domains get the "+."
@@ -192,17 +275,18 @@ domain_list_to_provider() { # $1 = resources file, $2 = providers file
 # $1 = routing_mode, $2 = hp_dir (default $HP_DIR), $3 = run_dir (default $RUN_DIR)
 sync_rule_files() {
 	local rmode="$1"
-	local hp_dir="${2:-${HP_DIR:-/etc/homeproxy}}"
+	local hp_dir="${2:-${HP_DIR:-${HP_RES_DIR:+${HP_RES_DIR%/resources}}}}"
+	hp_dir="${hp_dir:-/etc/homeproxy}"
 	local run_dir="${3:-${RUN_DIR:-/var/run/homeproxy}}"
 	local prov_dir="$run_dir/providers" f want=""
 	mkdir -p "$prov_dir" || return 0
 	want="china_list.txt gfw_list.txt china_ip4.txt china_ip6.txt"
 	for f in direct_list.txt proxy_list.txt; do
-		[ -s "$hp_dir/resources/$f" ] && want="$want $f"
+		[ -f "$hp_dir/resources/$f" ] && want="$want $f"
 	done
 	if [ "$rmode" = "custom" ]; then
 		for f in direct_ip.txt proxy_ip.txt; do
-			[ -s "$hp_dir/resources/$f" ] && want="$want $f"
+			[ -f "$hp_dir/resources/$f" ] && want="$want $f"
 		done
 	fi
 	for f in $want; do

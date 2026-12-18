@@ -799,7 +799,7 @@ local M = {}
 function M.cursor()
 	local db = {
 		homeproxy = {
-			config = { [".name"]="config", [".type"]="homeproxy", enabled="1", main_node="n1", routing_mode="bypass_mainland_china", proxy_mode="redirect_tproxy" },
+			config = { [".name"]="config", [".type"]="homeproxy", enabled="1", main_node="n1", custom_config=os.getenv("MOCK_CUSTOM_CONFIG"), routing_mode="bypass_mainland_china", proxy_mode="redirect_tproxy" },
 			control = { [".name"]="control", [".type"]="homeproxy", lan_proxy_mode="only_proxy" },
 			subscription = { [".name"]="subscription", [".type"]="homeproxy" },
 			infra = { [".name"]="infra", [".type"]="homeproxy", mixed_port="5330" },
@@ -808,7 +808,7 @@ function M.cursor()
 	}
 	local cur = {}
 	function cur:load() return true end
-	function cur:get(c, s, o) local sec = db[c] and db[c][s]; return sec and (o and sec[o] or sec[".type"]) end
+	function cur:get(c, s, o) local sec = db[c] and db[c][s]; if not sec then return nil end; if o ~= nil then return sec[o] end; return sec[".type"] end
 	function cur:get_all(c, s) if s then return db[c] and db[c][s] end; return db[c] end
 	function cur:foreach(c, t, fn)
 		for _, s in pairs(db[c] or {}) do if s[".type"] == t then fn(s) end end
@@ -904,6 +904,23 @@ dofile(%q)
 	})
 	eq(r_setfail.ok, false, "web_api uci:set failure returns ok=false")
 	check(tostring(r_setfail.error):find("uci set failed", 1, true) ~= nil, "web_api surfaces uci set failed")
+
+	-- custom_config awareness in web_api
+	local r_cc_state = call_api({ qs = "action=state", extra_env = { MOCK_CUSTOM_CONFIG = "/data/custom.yaml" } })
+	eq(r_cc_state.custom_config, "/data/custom.yaml", "web_api state exposes config.custom_config")
+	local r_cc_set = call_api({
+		qs = "action=set_main_node", method = "POST", ctype = "application/json",
+		body = "n1",
+		extra_env = { MOCK_CUSTOM_CONFIG = "/data/custom.yaml" },
+	})
+	eq(r_cc_set.ok, false, "web_api set_main_node rejects writes when custom_config is active")
+	check(tostring(r_cc_set.error):find("custom_config", 1, true) ~= nil, "web_api set_main_node explains custom_config is active")
+	local r_cc_sub = call_api({
+		qs = "action=subscribe", method = "POST", ctype = "application/json",
+		body = "",
+		extra_env = { MOCK_CUSTOM_CONFIG = "/data/custom.yaml" },
+	})
+	eq(r_cc_sub.ok, false, "web_api subscribe rejects writes when custom_config is active")
 
 	-- #12 + wide-CIDR overlap: set_proxy_ips
 	local r_wide4 = call_api({

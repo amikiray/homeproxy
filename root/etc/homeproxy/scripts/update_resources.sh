@@ -176,12 +176,17 @@ check_list_update() {
     log "[$(to_upper "$listtype")] Successfully updated."
 
     # Allow batch callers (CLI `update-resources all`, update_crond.sh) to
-    # coalesce restarts into a single restart at the end.
-    if [ "${HP_NO_RESTART:-0}" != "1" ] && proc_running "[m]eow -f /var/run/homeproxy/meow-"; then
-        local _init
-        _init=$(resolve_init "/etc/init.d/$NAME:/data/other_vol/homeproxy/init.d/$NAME") || _init="/etc/init.d/$NAME"
-        "$_init" restart >/dev/null 2>&1 && \
-            log "[$(to_upper "$listtype")] Service restarted to apply new resources."
+    # coalesce reloads into a single action at the end. Prefer zero-downtime
+    # API + ipset hot reload when supported; fall back to a service restart.
+    if [ "${HP_NO_RESTART:-0}" != "1" ] && proc_running "[m]eow -f $RUN_DIR/meow-"; then
+        if hot_reload_resources "" "" "$RUN_DIR"; then
+            log "[$(to_upper "$listtype")] Hot-reloaded rule providers and ipsets (no restart)."
+        else
+            local _init
+            _init=$(resolve_init "/etc/init.d/$NAME:/data/other_vol/homeproxy/init.d/$NAME") || _init="/etc/init.d/$NAME"
+            "$_init" restart >/dev/null 2>&1 && \
+                log "[$(to_upper "$listtype")] Service restarted to apply new resources."
+        fi
     fi
     return 0
 }

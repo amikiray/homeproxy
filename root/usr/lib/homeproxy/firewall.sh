@@ -411,16 +411,14 @@ if [ "$lan_proxy_mode" = "disabled" ]; then
 	exit 0
 fi
 
-# Effective outbound the takeover arms would steer into (same source init.d
-# uses): custom routes via routing.default_outbound, every other mode via
-# config.main_node. nil == server-only deployment: installing the
-# redirect/tproxy arms would blackhole LAN traffic into a nonexistent
-# proxy, so warn and skip them (their mode ipsets are skipped too -- an
-# empty-set abort must not tear down a pure-server box). The server filter
-# accepts above and the dnsmasq DNS hijack below still run.
-outbound_node=$(uci_get "config.main_node")
-[ "$routing_mode" = "custom" ] && outbound_node=$(uci_get "routing.default_outbound")
-outbound_node=${outbound_node:-nil}
+# Effective outbound the takeover arms would steer into (shared helper with
+# init.d/CLI/watchdog): config.custom_config wins first, then custom routes via
+# routing.default_outbound, every other mode via config.main_node. nil ==
+# server-only deployment: installing the redirect/tproxy arms would blackhole
+# LAN traffic into a nonexistent proxy, so warn and skip them (their mode ipsets
+# are skipped too -- an empty-set abort must not tear down a pure-server box).
+# The server filter accepts above and the dnsmasq DNS hijack below still run.
+outbound_node=$(resolve_outbound_node "$CFG")
 if [ "$outbound_node" = "nil" ]; then
 	echo "homeproxy: WARNING: no outbound configured (main_node/default_outbound=nil) -- LAN steering arms skipped; only server filter accepts + DNS hijack applied." >&2
 fi
@@ -476,7 +474,7 @@ if [ "$outbound_node" != "nil" ] && { [ "$routing_mode" = "bypass_mainland_china
 	# direct-leak windows when only iptables chains were flushed.
 	cn_cnt=$(ipset list homeproxy_cn4 2>/dev/null | awk '/Number of entries/{print $4}')
 	[ -z "$cn_cnt" ] && cn_cnt=0
-	if [ "$cmd" != "reload" ] || [ "$cn_cnt" -le 0 ]; then
+	if [ "$cmd" != "reload" ] || [ "${HP_REBUILD_CN:-0}" = "1" ] || [ "$cn_cnt" -le 0 ]; then
 		build_ipset homeproxy_cn4 "$RES_DIR/china_ip4.txt" inet || {
 			echo "homeproxy: FATAL: failed to create CN ipset (ipset binary or kmod missing?). Aborting." >&2
 			stop_fw; exit 1
@@ -487,7 +485,7 @@ if [ "$outbound_node" != "nil" ] && { [ "$routing_mode" = "bypass_mainland_china
 	if [ "$ipv6" = "1" ]; then
 		cn6_cnt=$(ipset list homeproxy_cn6 2>/dev/null | awk '/Number of entries/{print $4}')
 		[ -z "$cn6_cnt" ] && cn6_cnt=0
-		if [ "$cmd" != "reload" ] || [ "$cn6_cnt" -le 0 ]; then
+		if [ "$cmd" != "reload" ] || [ "${HP_REBUILD_CN:-0}" = "1" ] || [ "$cn6_cnt" -le 0 ]; then
 			if ! build_ipset homeproxy_cn6 "$RES_DIR/china_ip6.txt" inet6; then
 				echo "homeproxy: WARNING: v6 CN ipset missing -- v6 TCP steering arm will be skipped." >&2
 			fi

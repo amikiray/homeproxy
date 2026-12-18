@@ -23,15 +23,22 @@ LUA_DIR="${HP_LIB_DIR:-/usr/lib/homeproxy}"
 export HP_LUAPATH="$LUA_DIR"
 RUN_DIR="/var/run/homeproxy"
 
-# Coalesce resource updates so we trigger at most one service restart instead of 4.
+# Coalesce resource updates into one hot reload (or service restart fallback).
 res_updated=0
 for i in china_ip4 china_ip6 gfw_list china_list; do
     HP_NO_RESTART=1 "$SCRIPTS_DIR/update_resources.sh" "$i"
     [ "$?" = "0" ] && res_updated=1
 done
 if [ "$res_updated" = "1" ] && proc_running "[m]eow -f $RUN_DIR/meow-"; then
-    _init=$(resolve_init "/etc/init.d/homeproxy:/data/other_vol/homeproxy/init.d/homeproxy") && \
-        "$_init" restart >/dev/null 2>&1
+    if ! hot_reload_resources "" "" "$RUN_DIR"; then
+        _init=$(resolve_init "/etc/init.d/homeproxy:/data/other_vol/homeproxy/init.d/homeproxy") && \
+            "$_init" restart >/dev/null 2>&1
+    fi
+fi
+
+# Custom-config deployments manage external proxy-providers outside UCI.
+if [ -n "$(uci -q get homeproxy.config.custom_config 2>/dev/null)" ]; then
+    exit 0
 fi
 
 # Node-name migration must run before the updater under the shared UCI lock.

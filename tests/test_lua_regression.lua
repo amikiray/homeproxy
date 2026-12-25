@@ -56,7 +56,8 @@ do
 				for k in pairs(v) do keys[#keys + 1] = tostring(k) end
 				table.sort(keys)
 				for _, k in ipairs(keys) do
-					local val = v[k] ~= nil and v[k] or v[tonumber(k)]
+					local val = v[k]
+					if val == nil then val = v[tonumber(k)] end
 					out[#out + 1] = esc_str(k) .. ":" .. encode(val)
 				end
 				return "{" .. table.concat(out, ",") .. "}"
@@ -591,6 +592,11 @@ do
 	local cfg = mock_json.decode(hp.readfile(hp.RUN_DIR .. "/meow-c.yaml"))
 	check(type(cfg) == "table", "meow-c.yaml parsed")
 	eq(cfg.dns and cfg.dns.ipv6, true, "ipv6_support='true' enables dns.ipv6")
+	eq(cfg.geodata and cfg.geodata["auto-update"], false, "geodata.auto-update disabled")
+	eq(cfg.geodata and cfg.geodata.proxy, "REJECT", "geodata.proxy set to REJECT")
+	eq(cfg.geodata and cfg.geodata["mmdb-path"], nil, "geodata.mmdb-path omitted (no /dev/null escape)")
+	eq(cfg.geodata and cfg.geodata["asn-path"], nil, "geodata.asn-path omitted (no /dev/null escape)")
+	eq(cfg.geodata and cfg.geodata["geosite-path"], nil, "geodata.geosite-path omitted (no /dev/null escape)")
 
 	-- Forward-referenced dialer-proxy resolved on cfg-rn_front-out
 	local found_front = false
@@ -633,6 +639,36 @@ do
 	local cfg2 = mock_json.decode(hp.readfile(hp.RUN_DIR .. "/meow-c.yaml"))
 	local ns_str2 = table.concat(cfg2.dns.nameserver or {}, " ")
 	check(ns_str2:find("https://1.1.1.1/dns-query?proxy=cfg-rn_front-out", 1, true) ~= nil, "custom dns.nameserver scans enabled non-rcode dns_server when default-dns placeholders are set")
+
+	-- Local/file ruleset staging: external absolute paths must be copied inside
+	-- RUN_DIR/providers/ (meow-rs confines rule-provider paths to home dir),
+	-- in-RUN_DIR absolute paths normalized to relative, and '..' traversal rejected.
+	local ext_file = TMP .. "/external_rules.txt"
+	hp.writefile(ext_file, "+.staged.example\n")
+	set_uci_config("homeproxy", {
+		{ "config", { [".type"] = "homeproxy", enabled = "1", routing_mode = "custom", ipv6_support = "0" } },
+		{ "infra", { [".type"] = "homeproxy", self_mark = "100", mixed_port = "5330", redirect_port = "5331", dns_port = "5333" } },
+		{ "routing", { [".type"] = "homeproxy", default_outbound = "rn1", default_outbound_dns = "default-dns" } },
+		{ "dns", { [".type"] = "homeproxy", default_server = "default-dns" } },
+		{ "n1", { [".type"] = "node", type = "direct" } },
+		{ "rn1", { [".type"] = "routing_node", enabled = "1", node = "n1" } },
+		{ "rs_ext", { [".type"] = "ruleset", enabled = "1", type = "local", format = "text", behavior = "domain", path = ext_file } },
+		{ "rs_rel", { [".type"] = "ruleset", enabled = "1", type = "file", format = "text", behavior = "domain", path = "./providers/custom.txt" } },
+		{ "rs_in", { [".type"] = "ruleset", enabled = "1", type = "file", format = "text", behavior = "domain", path = hp.RUN_DIR .. "/providers/inrun.txt" } },
+		{ "rs_bad", { [".type"] = "ruleset", enabled = "1", type = "file", format = "text", behavior = "domain", path = "../escape.txt" } },
+		{ "rs_miss", { [".type"] = "ruleset", enabled = "1", type = "local", format = "text", behavior = "domain", path = TMP .. "/does_not_exist.txt" } },
+		{ "rr_rs", { [".type"] = "routing_rule", enabled = "1", rule_set = { "rs_ext", "rs_rel", "rs_in", "rs_bad", "rs_miss" }, outbound = "rn1" } },
+	})
+	rc = run_generator(LIB_DIR .. "/generate_client.lua")
+	eq(rc, 0, "generate_client.lua local ruleset staging rc=0")
+	local cfg_rs = mock_json.decode(hp.readfile(hp.RUN_DIR .. "/meow-c.yaml"))
+	local rps = cfg_rs["rule-providers"] or {}
+	eq(rps["cfg-rs_ext-rule"] and rps["cfg-rs_ext-rule"].path, "providers/ruleset-rs_ext.txt", "external local ruleset staged inside RUN_DIR/providers/")
+	eq(hp.readfile(hp.RUN_DIR .. "/providers/ruleset-rs_ext.txt"), "+.staged.example\n", "staged external ruleset contents preserved verbatim")
+	eq(rps["cfg-rs_rel-rule"] and rps["cfg-rs_rel-rule"].path, "providers/custom.txt", "relative local ruleset strips leading ./")
+	eq(rps["cfg-rs_in-rule"] and rps["cfg-rs_in-rule"].path, "providers/inrun.txt", "in-RUN_DIR absolute ruleset relativized")
+	eq(rps["cfg-rs_bad-rule"], nil, "dotdot traversal ruleset rejected")
+	eq(rps["cfg-rs_miss-rule"], nil, "unreadable external ruleset rejected")
 end
 
 -- ===========================================================================

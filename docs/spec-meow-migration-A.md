@@ -494,7 +494,7 @@ dnsmasq 继续承担：**按域名分流**与 **ipset 填充**（`ipset=/<domain
 }
 ```
 
-`use-hosts`/`fake-ip*` 不发（dnsmasq 已处理本地名；fake-ip 会打乱 ipset 填充，禁用）。`fallback-filter` 仅在 bypass 模式且有 fallback 时发射：`{geoip:false, ipcidr:[bogon 段]}`——geoip 门需要 mmdb（一次性 ~21MB geodata），已用域名策略 + 静态 bogon 表替代；geodata 三项全钉 `/dev/null` 使按需下载永不触发。
+`use-hosts`/`fake-ip*` 不发（dnsmasq 已处理本地名；fake-ip 会打乱 ipset 填充，禁用）。`fallback-filter` 仅在 bypass 模式且有 fallback 时发射：`{geoip:false, ipcidr:[bogon 段]}`——geoip 门需要 mmdb（一次性 ~21MB geodata），已用域名策略 + 静态 bogon 表替代；`geodata` 设为 `{auto-update:false, proxy:"REJECT"}` 使定时与按需下载永不触发（兼容 `meow-rs` `#1258` 路径沙箱，不再使用 `/dev/null`）。
 
 ### 7.3 各 mode 的 nameserver 与 dnsmasq 生成项
 

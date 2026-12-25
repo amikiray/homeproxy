@@ -656,6 +656,62 @@ end
 -- ruleset sections -> rule-providers (spec §4.7/§4.9).
 ---------------------------------------------------------------------------
 local MEOW_RP_FORMAT = { text = true, yaml = true, mrs = true }
+
+local function has_dotdot_segment(path)
+	return path == ".."
+		or path:match("^%.%./") ~= nil
+		or path:match("/%.%.$") ~= nil
+		or path:match("/%.%./") ~= nil
+end
+
+-- Stage a local/file ruleset inside RUN_DIR so meow's provider-dir
+-- confinement never rejects external absolute paths (e.g. /etc/homeproxy/*).
+-- Returns a relative path under RUN_DIR, or nil after warning on error.
+local function stage_local_ruleset(sec)
+	local name = tostring(sec[".name"] or "?")
+	local raw = hp.trim(tostring(sec.path or ""))
+	if isEmpty(raw) then
+		warn("ruleset '%s': file provider requires a path -- skipped.", name)
+		return nil
+	end
+	if has_dotdot_segment(raw) then
+		warn("ruleset '%s': path '%s' contains '..' traversal -- skipped.", name, raw)
+		return nil
+	end
+	if raw:sub(1, 1) ~= "/" then
+		local rel = raw:gsub("^%./+", "")
+		if isEmpty(rel) then
+			warn("ruleset '%s': invalid relative path '%s' -- skipped.", name, raw)
+			return nil
+		end
+		return rel
+	end
+	local run_root = hp.RUN_DIR:gsub("/+$", "")
+	local prefix = run_root .. "/"
+	if raw:sub(1, #prefix) == prefix then
+		local rel = raw:sub(#prefix + 1):gsub("^/+", "")
+		if not isEmpty(rel) then return rel end
+		warn("ruleset '%s': invalid path '%s' -- skipped.", name, raw)
+		return nil
+	end
+	local data = hp.readfile(raw)
+	if data == nil then
+		warn("ruleset '%s': cannot read file '%s' -- skipped.", name, raw)
+		return nil
+	end
+	local base = raw:match("([^/]+)$") or ""
+	local ext = base:match("(%.%w+)$") or ""
+	local safe = name:gsub("[^%w_.-]", "_")
+	local rel = "providers/ruleset-" .. safe .. ext
+	hp.mkdir_p(run_root .. "/providers")
+	if not hp.atomic_write(run_root .. "/" .. rel, data) then
+		warn("ruleset '%s': failed to stage '%s' into %s -- skipped.",
+			name, raw, run_root .. "/" .. rel)
+		return nil
+	end
+	return rel
+end
+
 local function ruleset_provider(sec)
 	-- Returns provider name or nil (warned inside).
 	local name = "cfg-" .. sec[".name"] .. "-rule"
@@ -677,11 +733,9 @@ local function ruleset_provider(sec)
 		p.behavior = sec.behavior
 	end
 	if t == "local" or t == "file" then
-		if isEmpty(sec.path) then
-			warn("ruleset '%s': file provider requires a path -- skipped.", tostring(sec[".name"]))
-			return nil
-		end
-		p.type, p.path = "file", sec.path
+		local staged = stage_local_ruleset(sec)
+		if not staged then return nil end
+		p.type, p.path = "file", staged
 	elseif t == "remote" or t == "http" then
 		if isEmpty(sec.url) then
 			warn("ruleset '%s': http provider requires a url -- skipped.", tostring(sec[".name"]))
@@ -1613,13 +1667,13 @@ config.dns = dns
 
 -- Nothing in this config consumes geodata: rules use text rule-sets
 -- (china-ip4/6), the DNS fallback gate is a static ipcidr list, and
--- GEOSITE rules are dropped upstream. Point every path at /dev/null so
--- meow's on-demand fetch never downloads the ~21MB bundle over the
--- proxied chain (or anywhere else).
+-- GEOSITE rules are dropped upstream. Disable auto-update and set
+-- geodata.proxy = REJECT so on-demand fetch never downloads the ~21MB
+-- bundle (meow-rs >= #1258 confines geodata.*-path inside the provider
+-- directory and rejects /dev/null).
 config.geodata = {
-	["mmdb-path"] = "/dev/null",
-	["asn-path"] = "/dev/null",
-	["geosite-path"] = "/dev/null",
+	["auto-update"] = false,
+	["proxy"] = "REJECT",
 }
 
 -- ruleset providers may have been emitted during dns_rule processing.
